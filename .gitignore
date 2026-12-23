@@ -1,0 +1,6 @@
+# Build output and logs (the app's own .gitignore in src/ covers config.properties, *.keystore, out/ and APKs)
+build.log
+*.apk
+*.idsig
+i18n_check.txt
+i18n_report.txt

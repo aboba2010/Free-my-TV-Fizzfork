@@ -1,0 +1,882 @@
+package io.freemytv;
+
+import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.BitmapShader;
+import android.graphics.BlurMaskFilter;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.LinearGradient;
+import android.graphics.Matrix;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RadialGradient;
+import android.graphics.Rect;
+import android.graphics.RectF;
+import android.graphics.Shader;
+import android.graphics.Typeface;
+import android.os.Build;
+import android.text.TextUtils;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Random;
+
+/**
+ * iPhone-like glass home look: a deep emerald aurora background and a frosted glass slab holding the giant green
+ * gradient clock (with glossy pearl orbs for the colon and a small red badge at the bottom right, as in the photo).
+ * Everything is measured in the app's 1920 × 1080 design space and scaled by k = width / 1920.
+ */
+final class GlassHome {
+    // Slab geometry in design units (1920 × 1080).
+    static final float SLAB_L = 80, SLAB_T = 236, SLAB_R = 1840, SLAB_B = 790, SLAB_RAD = 72;
+    // The digits' ink box inside the slab: 398 tall fills ~80% of the slab's width with "20:46", as in the photo.
+    static final float CLOCK_TOP = 270, CLOCK_H = 398;
+
+    private static final float[] BG_STOPS = {0f, 0.35f, 0.62f, 0.86f, 1f};
+    private static final int[] BG_COLORS = {0xFF030A0E, 0xFF05141C, 0xFF071925, 0xFF041017, 0xFF02090D};
+    // cx, cy, rx, ry (fractions of the screen), r, g, b, strength
+    private static final float[][] BLOBS = {
+            {0.06f, 0.20f, 0.40f, 0.42f, 18, 205, 150, 0.42f},
+            {0.58f, 0.04f, 0.55f, 0.30f, 22, 175, 205, 0.26f},
+            {0.94f, 0.30f, 0.40f, 0.42f, 44, 92, 255, 0.40f},
+            {0.88f, 0.66f, 0.34f, 0.30f, 74, 228, 140, 0.16f},
+            {0.32f, 0.99f, 0.55f, 0.30f, 16, 165, 180, 0.30f},
+            {0.93f, 0.96f, 0.36f, 0.30f, 68, 60, 205, 0.24f},
+            {0.50f, 0.95f, 0.50f, 0.18f, 18, 130, 150, 0.10f},
+    };
+
+    private final Context ctx;
+    private final Paint bgPaint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
+    private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint clockPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
+    private final Paint glyphGlow = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint orbGlow = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint orbBase = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint orbBounce = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint orbSpec = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint badgePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint badgeText = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint halo = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final RectF rect = new RectF();
+    private final RectF screenRect = new RectF();
+    private final Rect textRect = new Rect();
+    private final Path clip = new Path();
+
+    private Bitmap bgCache;
+    private int bgW, bgH;
+    private Bitmap digitsCache;
+    private String digitsKey;
+    private float digitsK;
+    private Typeface clockFace;
+    private boolean blendOk = true;
+
+    GlassHome(Context c) {
+        ctx = c;
+        try {
+            clockFace = Typeface.createFromAsset(c.getAssets(), "fonts/Baloo2-ExtraBold.ttf");
+        } catch (RuntimeException e) {
+            clockFace = Typeface.create(Typeface.DEFAULT, Typeface.BOLD);
+        }
+        clockPaint.setTypeface(clockFace);
+        glyphGlow.setTypeface(clockFace);
+        glyphGlow.setColor(0x8046EBA5);
+        badgeText.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+        strokePaint.setStyle(Paint.Style.STROKE);
+        halo.setStyle(Paint.Style.STROKE);
+    }
+
+    // ------------------------------------------------------------------ background
+
+    private static int argb(float a, float r, float g, float b) {
+        return (Math.round(Math.max(0, Math.min(1, a)) * 255) << 24) | (Math.round(r) << 16) | (Math.round(g) << 8) | Math.round(b);
+    }
+
+    /** Base gradient colour at v (0 top .. 1 bottom). */
+    private static float[] baseAt(float v) {
+        int i = 0;
+        while (i < BG_STOPS.length - 2 && v > BG_STOPS[i + 1]) i++;
+        float t = Math.max(0, Math.min(1, (v - BG_STOPS[i]) / (BG_STOPS[i + 1] - BG_STOPS[i])));
+        int a = BG_COLORS[i], b = BG_COLORS[i + 1];
+        return new float[] {
+                ((a >> 16) & 255) + (((b >> 16) & 255) - ((a >> 16) & 255)) * t,
+                ((a >> 8) & 255) + (((b >> 8) & 255) - ((a >> 8) & 255)) * t,
+                (a & 255) + ((b & 255) - (a & 255)) * t};
+    }
+
+    private Paint blendPaint() {
+        Paint p = fillPaint;
+        if (Build.VERSION.SDK_INT >= 29 && blendOk) {
+            try {
+                p.setBlendMode(android.graphics.BlendMode.SCREEN);
+            } catch (RuntimeException e) {
+                blendOk = false;
+            }
+        }
+        return p;
+    }
+
+    private void buildBackground(Canvas c, int cw, int ch) {
+        fillPaint.setShader(new LinearGradient(0, 0, 0, ch, BG_COLORS, BG_STOPS, Shader.TileMode.CLAMP));
+        c.drawRect(0, 0, cw, ch, fillPaint);
+        fillPaint.setShader(null);
+
+        float[] stops = {0f, 0.35f, 0.6f, 0.8f, 1f, 1.25f, 1.5f};
+        float[] fall = {1f, 0.783f, 0.487f, 0.278f, 0.135f, 0.044f, 0.011f};
+        Paint bp = blendPaint();
+        for (float[] b : BLOBS) {
+            int[] colors = new int[stops.length];
+            for (int i = 0; i < stops.length; i++) colors[i] = argb(b[7] * fall[i], b[4], b[5], b[6]);
+            c.save();
+            c.translate(b[0] * cw, b[1] * ch);
+            c.scale(b[2] * cw, b[3] * ch);
+            bp.setShader(new RadialGradient(0, 0, 1.5f, colors, stops, Shader.TileMode.CLAMP));
+            c.drawCircle(0, 0, 1.5f, bp);
+            c.restore();
+        }
+        bp.setShader(null);
+        if (Build.VERSION.SDK_INT >= 29 && blendOk) bp.setBlendMode(null);
+
+        // Soft aurora ribbons, drawn on the software bitmap so the blur mask filter works.
+        float s = cw / 1920f;
+        Random rnd = new Random(13);
+        strokePaint.setStrokeCap(Paint.Cap.ROUND);
+        strokePaint.setStrokeJoin(Paint.Join.ROUND);
+        strokePaint.setMaskFilter(new BlurMaskFilter(Math.max(1, 26 * s), BlurMaskFilter.Blur.NORMAL));
+        int[][] cols = {{140, 255, 220}, {80, 225, 200}, {90, 190, 255}, {150, 160, 255}, {170, 250, 180}};
+        for (int n = 0; n < 12; n++) {
+            float y0 = 0.02f + rnd.nextFloat() * 0.90f;
+            float amp = 0.04f + rnd.nextFloat() * 0.09f;
+            float freq = 0.7f + rnd.nextFloat() * 1.3f;
+            float ph = rnd.nextFloat() * 6.28f;
+            float slope = -0.26f + rnd.nextFloat() * 0.52f;
+            float wdt = (10 + rnd.nextFloat() * 36) * s;
+            int al = 26 + rnd.nextInt(34);
+            int[] col = cols[rnd.nextInt(cols.length)];
+            Path path = new Path();
+            for (int i = 0; i <= 40; i++) {
+                float u = i / 40f;
+                float yy = (y0 + slope * (u - 0.5f) + amp * (float) Math.sin(u * freq * 6.2832f + ph)) * ch;
+                if (i == 0) path.moveTo(-20, yy); else path.lineTo(u * cw, yy);
+            }
+            strokePaint.setColor(argb(al / 255f, col[0], col[1], col[2]));
+            strokePaint.setStrokeWidth(wdt);
+            if (Build.VERSION.SDK_INT >= 29 && blendOk) strokePaint.setBlendMode(android.graphics.BlendMode.SCREEN);
+            c.drawPath(path, strokePaint);
+        }
+        strokePaint.setMaskFilter(null);
+        if (Build.VERSION.SDK_INT >= 29 && blendOk) strokePaint.setBlendMode(null);
+
+        // Particles.
+        Random pr = new Random(31);
+        int[][] pcols = {{255, 255, 255}, {190, 255, 235}, {160, 235, 230}, {170, 220, 255}};
+        fillPaint.setShader(null);
+        for (int n = 0; n < 150; n++) {
+            float x = pr.nextFloat() * cw, y = pr.nextFloat() * ch;
+            int al = 26 + pr.nextInt(84);
+            float rad = (0.6f + pr.nextFloat() * 1.8f) * s;
+            boolean skip = y / ch > 0.74f && y / ch < 0.97f && pr.nextFloat() < 0.68f;
+            int[] col = pcols[pr.nextInt(pcols.length)];
+            if (skip) continue;
+            fillPaint.setColor(argb(al / 255f, col[0], col[1], col[2]));
+            c.drawCircle(x, y, Math.max(1f, rad), fillPaint);
+        }
+        // Vignette.
+        fillPaint.setShader(new RadialGradient(cw * 0.5f, ch * 0.5f, (float) Math.sqrt(cw * cw * 0.62 + ch * ch * 0.55),
+                new int[] {0x00000000, 0x00000000, 0x66000406}, new float[] {0, 0.55f, 1f}, Shader.TileMode.CLAMP));
+        c.drawRect(0, 0, cw, ch, fillPaint);
+        fillPaint.setShader(null);
+    }
+
+    void drawBackground(Canvas c, int w, int h) {
+        int cw = Math.max(1, w / 2), ch = Math.max(1, h / 2);
+        if (bgCache == null || bgW != cw || bgH != ch) {
+            bgCache = Bitmap.createBitmap(cw, ch, Bitmap.Config.ARGB_8888);
+            bgW = cw;
+            bgH = ch;
+            buildBackground(new Canvas(bgCache), cw, ch);
+        }
+        screenRect.set(0, 0, w, h);
+        bgPaint.setAlpha(255);
+        c.drawBitmap(bgCache, null, screenRect, bgPaint);
+    }
+
+    /** Analytic copy of the background into an ARGB array (what the liquid glass refracts). */
+    void fillImage(int[] px, int width, int height) {
+        for (int y = 0; y < height; y++) {
+            float v = (y + 0.5f) / height;
+            float[] base = baseAt(v);
+            for (int x = 0; x < width; x++) {
+                float u = (x + 0.5f) / width;
+                float r = base[0], g = base[1], b = base[2];
+                for (float[] bl : BLOBS) {
+                    float dx = (u - bl[0]) / bl[2], dy = (v - bl[1]) / bl[3];
+                    float f = (float) Math.exp(-2.0 * (dx * dx + dy * dy)) * bl[7];
+                    if (f < 0.002f) continue;
+                    r += bl[4] * f;
+                    g += bl[5] * f;
+                    b += bl[6] * f;
+                }
+                int rr = Math.min(255, Math.round(r)), gg = Math.min(255, Math.round(g)), bb = Math.min(255, Math.round(b));
+                px[y * width + x] = 0xFF000000 | (rr << 16) | (gg << 8) | bb;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ glass slab
+
+    RectF slabRect(float k) {
+        rect.set(SLAB_L * k, SLAB_T * k, SLAB_R * k, SLAB_B * k);
+        return rect;
+    }
+
+    private final RectF haloRect = new RectF();
+
+    void drawSlab(Canvas c, Scene scene, float k, RectF slab) {
+        float rad = SLAB_RAD * k;
+        // Soft dark halo: a few widening translucent strokes instead of a blurred shadow (cheap on the TV GPU).
+        halo.setColor(0x3A000406);
+        for (int i = 0; i < 3; i++) {
+            float out = (2 + i * 5) * k;
+            halo.setStrokeWidth((8 + i * 6) * k);
+            haloRect.set(slab);
+            haloRect.inset(-out + 4 * k, -out + 4 * k);
+            c.drawRoundRect(haloRect, rad + out, rad + out, halo);
+        }
+        // Liquid glass, reading the emerald background image set on the scene.
+        scene.liquid(c, slab, rad, 0xFF04181A, 0.50f, 0.05f, 46 * k, 38 * k, 0.62f, 1f);
+        // Deepen it a little so the green digits pop, like the dark field of the photo.
+        fillPaint.setShader(new LinearGradient(0, slab.top, 0, slab.bottom, 0x70031013, 0x26031013, Shader.TileMode.CLAMP));
+        c.drawRoundRect(slab, rad, rad, fillPaint);
+        // Glassy top sheen.
+        fillPaint.setShader(new LinearGradient(0, slab.top, 0, slab.top + 150 * k, 0x42FFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
+        c.drawRoundRect(slab, rad, rad, fillPaint);
+        fillPaint.setShader(null);
+        // Rim + specular highlight line + corner glints.
+        haloRect.set(slab);
+        haloRect.inset(1.1f * k, 1.1f * k);
+        strokePaint.setShader(null);
+        strokePaint.setMaskFilter(null);
+        strokePaint.setStrokeWidth(2.2f * k);
+        strokePaint.setColor(0xB8E8FCF7);
+        c.drawRoundRect(haloRect, rad - 1.1f * k, rad - 1.1f * k, strokePaint);
+        strokePaint.setStrokeWidth(2.6f * k);
+        strokePaint.setStrokeCap(Paint.Cap.ROUND);
+        strokePaint.setColor(0xA6FFFFFF);
+        c.drawLine(slab.left + 96 * k, slab.top + 2.6f * k, slab.right - 96 * k, slab.top + 2.6f * k, strokePaint);
+        float ir = rad - 2.4f * k;
+        haloRect.set(slab.left + 2.4f * k, slab.top + 2.4f * k, slab.left + 2.4f * k + 2 * ir, slab.top + 2.4f * k + 2 * ir);
+        c.drawArc(haloRect, 186, 78, false, strokePaint);
+        haloRect.set(slab.right - 2.4f * k - 2 * ir, slab.top + 2.4f * k, slab.right - 2.4f * k, slab.top + 2.4f * k + 2 * ir);
+        c.drawArc(haloRect, 276, 78, false, strokePaint);
+        strokePaint.setStrokeCap(Paint.Cap.BUTT);
+    }
+
+    // ------------------------------------------------------------------ clock digits
+
+    private Bitmap digits(float k, String text) {
+        String key = text + "|" + Math.round(k * 1000);
+        if (digitsCache != null && key.equals(digitsKey) && digitsK == k) return digitsCache;
+        float H = CLOCK_H * k;
+        float top = CLOCK_TOP * k;
+        int x0 = Math.round(SLAB_L * k), x1 = Math.round(SLAB_R * k);
+        int y0 = Math.round((CLOCK_TOP - 26) * k), y1 = Math.round((CLOCK_TOP + CLOCK_H + 26) * k);
+        int bw = Math.max(1, x1 - x0), bh = Math.max(1, y1 - y0);
+        // The old bitmap isn't recycled here: the GPU may still be showing it in the frame being drawn; it is collected.
+        digitsCache = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888);
+        Canvas sc = new Canvas(digitsCache);
+        sc.translate(-x0, -y0);
+        sc.save();
+        drawDigits(sc, k, SLAB_L * k + (SLAB_R - SLAB_L) * k / 2f, top, H, text);
+        sc.restore();
+        digitsKey = key;
+        digitsK = k;
+        return digitsCache;
+    }
+
+    /** Draws the digits with glow, green gradient, gloss and the pearl orbs; `cx` is the centre, `top` the ink top. */
+    private void drawDigits(Canvas c, float k, float cx, float top, float H, String text) {
+        float size = H * 300f / 191f;
+        clockPaint.setTextSize(size);
+        clockPaint.setTypeface(clockFace);
+        glyphGlow.setTextSize(size);
+        glyphGlow.setTypeface(clockFace);
+        if (glyphGlow.getMaskFilter() == null) glyphGlow.setMaskFilter(new BlurMaskFilter(9 * k, BlurMaskFilter.Blur.NORMAL));
+        if (orbSpec.getMaskFilter() == null) orbSpec.setMaskFilter(new BlurMaskFilter(Math.max(0.5f, H * 0.022f), BlurMaskFilter.Blur.NORMAL));
+
+        // Leading digits, ':' or '.' are the big digits; whatever follows ("PM", "AM", a locale suffix) is drawn smaller.
+        String main = text, suffix = "";
+        int cut = 0;
+        while (cut < text.length()) {
+            char ch = text.charAt(cut);
+            if (ch >= '0' && ch <= '9' || ch == ':' || ch == '.') cut++;
+            else break;
+        }
+        if (cut == 0) cut = text.length();   // no digits at all (unexpected): draw it all as glyphs
+        if (cut < text.length()) {
+            main = text.substring(0, cut);
+            suffix = text.substring(cut).trim();
+        }
+        float smallGap = -0.012f * H;
+        // A little wider than the orbs: the digits keep clear air around the colon instead of touching the pearls.
+        float colonSlot = 0.29f * H;
+        float orbD = 0.2255f * H;
+
+        // Lay out: kind 0 = glyph, kind 1 = colon (orbs). `glyphs` holds the drawn characters only (no colons), so a
+        // glyph's index in it is its index in the string handed to drawText.
+        List<int[]> kinds = new ArrayList<>();
+        List<Float> widths = new ArrayList<>();
+        List<Rect> bounds = new ArrayList<>();
+        StringBuilder glyphs = new StringBuilder();
+        float total = 0;
+        int prevKind = -1;
+        for (int i = 0; i < main.length(); i++) {
+            char ch = main.charAt(i);
+            if (ch == ':') {
+                kinds.add(new int[] {1, 0});
+                widths.add(colonSlot);
+                bounds.add(new Rect());
+                total += colonSlot;
+                prevKind = 1;
+            } else if (ch == ' ') {
+                continue;
+            } else {
+                textRect.setEmpty();
+                clockPaint.getTextBounds(main, i, i + 1, textRect);
+                float w = textRect.width();
+                if (prevKind == 0) total += smallGap;
+                kinds.add(new int[] {0, ch});
+                glyphs.append(ch);
+                widths.add(w);
+                bounds.add(new Rect(textRect));
+                total += w;
+                prevKind = 0;
+            }
+        }
+        // Suffix (AM/PM) in smaller letters after the digits.
+        float suffixSize = size * 0.30f;
+        float suffixW = 0;
+        if (!suffix.isEmpty()) {
+            suffixW = clockPaint.measureText(suffix) * 0.30f + 0.05f * H;
+            total += suffixW;
+        }
+        float startX = cx - total / 2f;
+        float gradEnd = startX + Math.max(1, total - (suffix.isEmpty() ? 0 : suffixW));
+
+        // 1) glow
+        float x = startX;
+        int gi = 0;
+        for (int i = 0; i < kinds.size(); i++) {
+            int[] kd = kinds.get(i);
+            if (kd[0] == 1) {
+                float ocx = x + colonSlot / 2f;
+                for (int j = 0; j < 2; j++) {
+                    float cy = top + H * (0.5f + (j == 0 ? -0.215f : 0.215f));
+                    orbGlow.setShader(new RadialGradient(ocx, cy, orbD * 0.95f, argb(0.42f, 110, 245, 165), argb(0f, 110, 245, 165), Shader.TileMode.CLAMP));
+                    c.drawCircle(ocx, cy, orbD * 0.95f, orbGlow);
+                }
+            } else {
+                Rect b = bounds.get(i);
+                c.drawText(glyphs, gi, gi + 1, x - b.left, top - b.top, glyphGlow);
+                gi++;
+            }
+            if (kd[0] == 0 && i + 1 < kinds.size() && kinds.get(i + 1)[0] == 0) x += widths.get(i) + smallGap;
+            else x += widths.get(i);
+        }
+        orbGlow.setShader(null);
+
+        // 2) green gradient fill
+        int[] gcol = {0xFF148B79, 0xFF1E9E82, 0xFF3ABA8C, 0xFF5AD696, 0xFF7CECA2, 0xFFA4F8B2};
+        float[] gpos = {0f, 0.26f, 0.50f, 0.72f, 0.86f, 1f};
+        clockPaint.setShader(new LinearGradient(startX, 0, Math.max(startX + 1, gradEnd), 0, gcol, gpos, Shader.TileMode.CLAMP));
+        x = startX;
+        gi = 0;
+        for (int i = 0; i < kinds.size(); i++) {
+            int[] kd = kinds.get(i);
+            if (kd[0] == 0) {
+                Rect b = bounds.get(i);
+                c.drawText(glyphs, gi, gi + 1, x - b.left, top - b.top, clockPaint);
+                gi++;
+            }
+            if (kd[0] == 0 && i + 1 < kinds.size() && kinds.get(i + 1)[0] == 0) x += widths.get(i) + smallGap;
+            else x += widths.get(i);
+        }
+        // 3) glossy top sheen on the glyphs (another pass with a vertical white gradient)
+        int sheen = clockPaint.getColor();
+        clockPaint.setShader(new LinearGradient(0, top, 0, top + H * 0.62f, new int[] {0x66FFFFFF, 0x1FFFFFFF, 0x00FFFFFF}, new float[] {0f, 0.35f, 1f}, Shader.TileMode.CLAMP));
+        x = startX;
+        gi = 0;
+        for (int i = 0; i < kinds.size(); i++) {
+            int[] kd = kinds.get(i);
+            if (kd[0] == 0) {
+                Rect b = bounds.get(i);
+                c.drawText(glyphs, gi, gi + 1, x - b.left, top - b.top, clockPaint);
+                gi++;
+            }
+            if (kd[0] == 0 && i + 1 < kinds.size() && kinds.get(i + 1)[0] == 0) x += widths.get(i) + smallGap;
+            else x += widths.get(i);
+        }
+        clockPaint.setShader(null);
+        clockPaint.setColor(sheen);
+
+        // 4) suffix in smaller gradient letters
+        if (!suffix.isEmpty()) {
+            float sx = startX + total - suffixW + 0.02f * H;
+            Paint sp = clockPaint;
+            sp.setTextSize(suffixSize);
+            sp.setShader(new LinearGradient(sx, 0, sx + suffixW, 0, 0xFFA4F8B2, 0xFF7CECA2, Shader.TileMode.CLAMP));
+            c.drawText(suffix, sx, top + H, sp);
+            sp.setShader(null);
+            sp.setTextSize(size);
+        }
+
+        // 5) orbs
+        x = startX;
+        for (int i = 0; i < kinds.size(); i++) {
+            int[] kd = kinds.get(i);
+            if (kd[0] == 1) {
+                float ocx = x + colonSlot / 2f;
+                float r = orbD / 2f;
+                drawOrb(c, ocx, top + H * (0.5f - 0.215f), r);
+                drawOrb(c, ocx, top + H * (0.5f + 0.215f), r);
+            }
+            if (kd[0] == 0 && i + 1 < kinds.size() && kinds.get(i + 1)[0] == 0) x += widths.get(i) + smallGap;
+            else x += widths.get(i);
+        }
+    }
+
+    private void drawOrb(Canvas c, float cx, float cy, float r) {
+        // soft dark shadow below-right
+        orbGlow.setShader(null);
+        orbGlow.setColor(0xA6010A0B);
+        orbGlow.setMaskFilter(new BlurMaskFilter(Math.max(1f, r * 0.22f), BlurMaskFilter.Blur.NORMAL));
+        c.drawCircle(cx + r * 0.06f, cy + r * 0.14f, r * 1.0f, orbGlow);
+        orbGlow.setMaskFilter(null);
+        // mint under-glow
+        orbGlow.setShader(new RadialGradient(cx, cy, r * 1.9f, new int[] {0x6678F5AF, 0x2278F5AF, 0x0078F5AF}, new float[] {0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
+        c.drawCircle(cx, cy, r * 1.9f, orbGlow);
+        orbGlow.setShader(null);
+        // sphere
+        c.save();
+        clip.reset();
+        clip.addCircle(cx, cy, r, Path.Direction.CW);
+        c.clipPath(clip);
+        orbBase.setShader(new RadialGradient(cx - r * 0.30f, cy - r * 0.34f, r * 1.55f,
+                new int[] {0xFFFFFFFF, 0xFFF0F5F5, 0xFFCBD5D7, 0xFFA6B2B6, 0xFF85939A, 0xFF9DAEAE},
+                new float[] {0f, 0.12f, 0.30f, 0.58f, 0.84f, 1f}, Shader.TileMode.CLAMP));
+        c.drawCircle(cx, cy, r + 0.5f, orbBase);
+        orbBase.setShader(null);
+        // green bounce from the digits at the lower right
+        orbBounce.setShader(new RadialGradient(cx + r * 0.36f, cy + r * 0.44f, r * 0.85f,
+                new int[] {0x8078F0A0, 0x3878F0A0, 0x0078F0A0}, new float[] {0f, 0.5f, 1f}, Shader.TileMode.CLAMP));
+        c.drawCircle(cx, cy, r + 0.5f, orbBounce);
+        orbBounce.setShader(null);
+        // darker toward the bottom edge
+        orbBounce.setShader(new LinearGradient(0, cy + r * 0.1f, 0, cy + r, 0x00040C0E, 0x40040C0E, Shader.TileMode.CLAMP));
+        c.drawCircle(cx, cy, r + 0.5f, orbBounce);
+        orbBounce.setShader(null);
+        c.restore();
+        // specular glint
+        orbSpec.setColor(0xF2FFFFFF);
+        c.drawCircle(cx - r * 0.30f, cy - r * 0.36f, r * 0.15f, orbSpec);
+    }
+
+    void drawDigits(Canvas c, float k, RectF slab, String text) {
+        Bitmap b = digits(k, text);
+        c.drawBitmap(b, Math.round(SLAB_L * k), Math.round((CLOCK_TOP - 26) * k), bgPaint);
+    }
+
+    // ------------------------------------------------------------------ red badge with a sparkle + short date
+
+    void drawBadge(Canvas c, float k, float right, float bottom, String label) {
+        float size = 34 * k;
+        float x0 = right - size, y0 = bottom - size;
+        badgePaint.setShader(new LinearGradient(0, y0, 0, bottom, 0xFFFF4636, 0xFFE3221C, Shader.TileMode.CLAMP));
+        c.drawRoundRect(x0, y0, right, bottom, 10 * k, 10 * k, badgePaint);
+        badgePaint.setShader(null);
+        // white 4-point sparkle
+        float scx = x0 + size / 2f, scy = y0 + size / 2f, longR = size * 0.27f, shortR = size * 0.10f;
+        Path star = new Path();
+        for (int i = 0; i < 8; i++) {
+            double ang = i * Math.PI / 4 - Math.PI / 2;
+            float rr = (i % 2 == 0) ? longR : shortR;
+            float px = scx + (float) (Math.cos(ang) * rr), py = scy + (float) (Math.sin(ang) * rr);
+            if (i == 0) star.moveTo(px, py); else star.lineTo(px, py);
+        }
+        star.close();
+        fillPaint.setShader(null);
+        fillPaint.setColor(0xFAFFFFFF);
+        c.drawPath(star, fillPaint);
+        // label ("23 декабря 2026") to the left of the badge, right-aligned against it; a long month name shrinks a little
+        badgeText.setTextSize(30 * k);
+        badgeText.setColor(0xF2F5FAF9);
+        badgeText.setTextAlign(Paint.Align.RIGHT);
+        float maxW = 268 * k, tw = badgeText.measureText(label);
+        if (tw > maxW) badgeText.setTextSize(Math.max(20 * k, 30 * k * maxW / tw));
+        c.drawText(label, x0 - 14 * k, bottom - 5 * k, badgeText);
+    }
+
+    // ------------------------------------------------------------------ focused app tile: ambient aura, glow ring, equalizer + notes
+
+    private final Paint fxFill = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint fxStroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint fxText = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
+    private final Path fxPath = new Path();
+    private final Path fxFlag = new Path();
+    private static final float[] BAR_SPEED = {5.1f, 6.4f, 4.3f, 7.3f, 5.7f, 6.9f, 4.9f};
+    private static final float[] BAR_PHASE = {0.2f, 1.7f, 3.1f, 0.9f, 4.4f, 2.3f, 5.2f};
+    private static final float[] NOTE_X = {-0.34f, 0.30f, -0.12f};
+    private static final float[] NOTE_OFFS = {0.05f, 0.42f, 0.72f};
+    private static final float[] NOTE_SIZES = {21f, 27f, 17f};
+    private static final float[] NOTE_DRIFT = {14f, -18f, 9f};
+
+    /** Each app's ambient colour (the glow behind the focused tile). */
+    static int brandColor(String key, String pkg) {
+        String s = ((key == null ? "" : key) + " " + (pkg == null ? "" : pkg)).toLowerCase(java.util.Locale.ROOT);
+        if (s.contains("netflix")) return 0xFFFF4757;
+        if (s.contains("music")) return 0xFFFF5A5F;         // YouTube Music (before YouTube, which matches it too)
+        if (s.contains("youtube") || s.contains("smarttube")) return 0xFF5FE9D0;
+        if (s.contains("vending")) return 0xFF3DDC84;       // Google Play
+        if (s.contains("lampa")) return 0xFFFFB74D;
+        if (s.contains("globo")) return 0xFFFF7A45;
+        if (s.contains("prime") || s.contains("amazon")) return 0xFF49A8FF;
+        if (s.contains("disney")) return 0xFF4C86FF;
+        if (s.contains("max") || s.contains("hbo")) return 0xFF9B7BFF;
+        if (s.contains("apple")) return 0xFFE6F1F5;
+        if (s.contains("twitch")) return 0xFFA970FF;
+        if (s.contains("spotify")) return 0xFF3BE38B;
+        if (s.contains("plex")) return 0xFFF5C542;
+        return 0xFF63E6C8;
+    }
+
+    /** A soft brand-coloured halo around the focused tile, as if the app lit the glass behind it. */
+    void drawTileAura(Canvas c, RectF cell, float k, float a, int color) {
+        if (a <= 0.01f) return;
+        float grow = Math.max(cell.width(), cell.height()) * 0.42f;
+        rect.set(cell.left - grow, cell.top - grow, cell.right + grow, cell.bottom + grow);
+        float r = rect.width() * 0.5f;
+        int r0 = (color >> 16) & 255, g0 = (color >> 8) & 255, b0 = color & 255;
+        fxFill.setShader(new RadialGradient(cell.centerX(), cell.centerY(), r,
+                new int[] {argb(0.46f * a, r0, g0, b0), argb(0.20f * a, r0, g0, b0), argb(0f, r0, g0, b0)},
+                new float[] {0.30f, 0.62f, 1f}, Shader.TileMode.CLAMP));
+        c.drawRoundRect(rect, 70 * k, 70 * k, fxFill);
+        fxFill.setShader(null);
+    }
+
+    /**
+     * Focus effects of the focused shelf tile: a white glow ring (like the mockup), seven mint equalizer bars standing
+     * on the tile's top edge and three little notes drifting up. `t` is the time in seconds (drives the animation),
+     * `a` the focus amount 0..1 so everything fades with the focus spring.
+     */
+    void drawTileFx(Canvas c, float k, RectF cell, float radius, float a, float t, int color) {
+        if (a <= 0.01f) return;
+        // --- white ring: outer glow strokes, then the crisp line
+        float off = 3f * k;
+        fxStroke.setShader(null);
+        fxStroke.setStyle(Paint.Style.STROKE);
+        fxStroke.setStrokeCap(Paint.Cap.ROUND);
+        rect.set(cell);
+        rect.inset(-off, -off);
+        float rr = radius + off;
+        fxStroke.setColor(argb(0.10f * a, 255, 255, 255));
+        fxStroke.setStrokeWidth(15 * k);
+        c.drawRoundRect(rect, rr, rr, fxStroke);
+        fxStroke.setColor(argb(0.22f * a, 235, 255, 250));
+        fxStroke.setStrokeWidth(7.5f * k);
+        c.drawRoundRect(rect, rr, rr, fxStroke);
+        fxStroke.setColor(argb(0.96f * a, 255, 255, 255));
+        fxStroke.setStrokeWidth(3.2f * k);
+        c.drawRoundRect(rect, rr, rr, fxStroke);
+
+        // --- equalizer: 7 rounded mint bars centred on the tile, their feet just above its top edge
+        int bars = 7;
+        float bw = 7 * k, gap = 7 * k, total = bars * bw + (bars - 1) * gap;
+        float left = cell.centerX() - total / 2f, foot = cell.top - 8 * k, maxH = 46 * k;
+        float barA = a;
+        int r0 = (color >> 16) & 255, g0 = (color >> 8) & 255, b0 = color & 255;
+        for (int i = 0; i < bars; i++) {
+            float w1 = 0.5f + 0.5f * (float) Math.sin(t * BAR_SPEED[i] + BAR_PHASE[i]);
+            float w2 = 0.5f + 0.5f * (float) Math.sin(t * BAR_SPEED[i] * 0.53f + BAR_PHASE[i] * 1.9f);
+            float h = (9 + (maxH - 9) * (0.25f + 0.75f * (w1 * 0.65f + w2 * 0.35f))) * k * (0.55f + 0.45f * a);
+            float x = left + i * (bw + gap);
+            // pale mint at the top fading to a saturated cyan-mint at the foot
+            int top = argb(0.92f * barA, 236, 255, 248), bot = argb(0.92f * barA, 86, 226, 204);
+            fxFill.setShader(new LinearGradient(0, foot - h, 0, foot, top, bot, Shader.TileMode.CLAMP));
+            c.drawRoundRect(x, foot - h, x + bw, foot, bw / 2f, bw / 2f, fxFill);
+        }
+        fxFill.setShader(null);
+        // soft mint under-glow at the bars' feet
+        fxFill.setShader(new RadialGradient(cell.centerX(), foot, total * 0.85f,
+                new int[] {argb(0.30f * a, 120, 240, 215), argb(0f, 120, 240, 215)}, new float[] {0f, 1f}, Shader.TileMode.CLAMP));
+        rect.set(cell.centerX() - total, foot - 16 * k, cell.centerX() + total, foot + 14 * k);
+        c.drawRoundRect(rect, 16 * k, 16 * k, fxFill);
+        fxFill.setShader(null);
+
+        // --- three notes drifting up and to the side, fading in and out
+        float period = 4.6f;
+        for (int i = 0; i < 3; i++) {
+            float p = ((t / period + NOTE_OFFS[i]) % 1f + 1f) % 1f;
+            float life = (float) Math.sin(Math.PI * p);
+            float alpha = a * life;
+            if (alpha < 0.02f) continue;
+            float size = NOTE_SIZES[i] * k * (0.8f + 0.2f * a);
+            float nx = cell.centerX() + NOTE_X[i] * cell.width() + NOTE_DRIFT[i] * k * p + 6 * k * (float) Math.sin(p * 6.283f + i);
+            float ny = cell.top - 14 * k - p * 62 * k;
+            int nc = i == 1 ? color : 0xFFC9FFE8;
+            drawNote(c, nx, ny, size, argb(alpha, (nc >> 16) & 255, (nc >> 8) & 255, nc & 255));
+        }
+
+        // --- tiny sparkles on the ring's top corners (a quiet detail of the glass)
+        for (int i = 0; i < 2; i++) {
+            float tw = 0.5f + 0.5f * (float) Math.sin(t * 2.1f + i * 2.4f);
+            float sx = i == 0 ? cell.left + 12 * k : cell.right - 12 * k, sy = cell.top + 8 * k;
+            float sr = (2.2f + 2.6f * tw) * k;
+            fxFill.setColor(argb(0.75f * a * (0.4f + 0.6f * tw), 255, 255, 255));
+            fxPath.reset();
+            for (int j = 0; j < 8; j++) {
+                double ang = j * Math.PI / 4 - Math.PI / 2;
+                float rr2 = (j % 2 == 0) ? sr : sr * 0.32f;
+                float px = sx + (float) (Math.cos(ang) * rr2), py = sy + (float) (Math.sin(ang) * rr2);
+                if (j == 0) fxPath.moveTo(px, py); else fxPath.lineTo(px, py);
+            }
+            fxPath.close();
+            c.drawPath(fxPath, fxFill);
+        }
+    }
+
+    /** One eighth note (filled head + stem + flag), head centred at (x, y), about `s` tall. */
+    private void drawNote(Canvas c, float x, float y, float s, int color) {
+        fxFill.setShader(null);
+        fxFill.setColor(color);
+        c.save();
+        c.rotate(-22f, x, y);
+        c.drawOval(x - s * 0.25f, y - s * 0.18f, x + s * 0.25f, y + s * 0.18f, fxFill);
+        c.restore();
+        float sx = x + s * 0.21f, top = y - s * 0.95f;
+        fxStroke.setShader(null);
+        fxStroke.setColor(color);
+        fxStroke.setStrokeCap(Paint.Cap.ROUND);
+        fxStroke.setStrokeWidth(Math.max(1f, s * 0.095f));
+        c.drawLine(sx, y - s * 0.04f, sx, top, fxStroke);
+        fxFlag.reset();
+        fxFlag.moveTo(sx, top);
+        fxFlag.quadTo(sx + s * 0.42f, top + s * 0.14f, sx + s * 0.32f, top + s * 0.52f);
+        fxFlag.quadTo(sx + s * 0.40f, top + s * 0.20f, sx + s * 0.06f, top + s * 0.14f);
+        fxFlag.close();
+        c.drawPath(fxFlag, fxFill);
+    }
+
+    // ------------------------------------------------------------------ now playing (music) and tab messages on the slab
+
+    private final Paint npPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
+    private final Paint npLabel = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
+    private final Paint npBar = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+    /**
+     * The slab's "now playing" face, shown instead of the clock while an app plays music: a small mint label with
+     * bouncing level bars, the track title in the clock face (shrunk to fit the slab) and the artist · app line below.
+     * `t` is the time in seconds, driving the bars.
+     */
+    void drawNowPlaying(Canvas c, float k, RectF slab, String title, String artist, String app, float t) {
+        float cx = slab.centerX(), top = slab.top, maxW = slab.width() - 240 * k;
+        // Small mint label with four level bars, centred above the title.
+        npLabel.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+        npLabel.setTextSize(30 * k);
+        npLabel.setLetterSpacing(0.16f);
+        npLabel.setColor(0xCC8FF5CF);
+        String label = Ui.tr("Now playing").toUpperCase(java.util.Locale.ROOT);
+        float lw = npLabel.measureText(label), barsW = 44 * k, gap = 18 * k;
+        float ly = top + 108 * k, lx = cx - (lw + barsW + gap) / 2f;
+        for (int i = 0; i < 4; i++) {
+            float lvl = 0.35f + 0.65f * Math.abs((float) Math.sin(t * (3.4f + i * 0.7f) + i * 1.1f));
+            float bh = 30 * k * lvl, bx = lx + i * 11 * k;
+            npBar.setColor(0xFF7CF0C4);
+            c.drawRoundRect(bx, ly - bh, bx + 6 * k, ly, 3 * k, 3 * k, npBar);
+        }
+        c.drawText(label, lx + barsW + gap, ly, npLabel);
+
+        // Title: the clock face, shrunk to fit one line, with the mint gradient.
+        String t1 = title == null ? "" : title.trim();
+        npPaint.setTypeface(clockFace);
+        float size = 150 * k;
+        npPaint.setTextSize(size);
+        float tw = npPaint.measureText(t1);
+        if (tw > maxW && tw > 0) {
+            size = Math.max(64 * k, size * maxW / tw);
+            npPaint.setTextSize(size);
+        }
+        if (npPaint.measureText(t1) > maxW) t1 = fit(t1, npPaint, maxW);
+        float base = top + 330 * k;
+        npPaint.setShader(new LinearGradient(cx - maxW / 2f, 0, cx + maxW / 2f, 0,
+                new int[] {0xFFEFFFF8, 0xFFB8F8D6, 0xFF6FEFC0}, new float[] {0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
+        npPaint.setTextAlign(Paint.Align.CENTER);
+        c.drawText(t1, cx, base, npPaint);
+        npPaint.setShader(null);
+        npPaint.setTextAlign(Paint.Align.LEFT);
+
+        // Artist · app below.
+        String sub = artist == null ? "" : artist.trim();
+        if (app != null && !app.trim().isEmpty()) sub = sub.isEmpty() ? app.trim() : sub + " · " + app.trim();
+        if (!sub.isEmpty()) {
+            npPaint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.NORMAL));
+            npPaint.setTextSize(44 * k);
+            npPaint.setColor(0xD9E2F4EE);
+            if (npPaint.measureText(sub) > maxW) sub = fit(sub, npPaint, maxW);
+            npPaint.setTextAlign(Paint.Align.CENTER);
+            c.drawText(sub, cx, top + 412 * k, npPaint);
+            npPaint.setTextAlign(Paint.Align.LEFT);
+        }
+    }
+
+    /** A quiet message on the slab (a tab with nothing to show yet): a mint title and up to two soft lines. */
+    void drawSlabMessage(Canvas c, float k, RectF slab, String title, String line1, String line2) {
+        float cx = slab.centerX(), top = slab.top, maxW = slab.width() - 260 * k;
+        npPaint.setTypeface(clockFace);
+        npPaint.setTextSize(120 * k);
+        npPaint.setTextAlign(Paint.Align.CENTER);
+        npPaint.setShader(new LinearGradient(cx - maxW / 2f, 0, cx + maxW / 2f, 0,
+                new int[] {0xFFEFFFF8, 0xFFB8F8D6, 0xFF6FEFC0}, new float[] {0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
+        c.drawText(title, cx, top + 250 * k, npPaint);
+        npPaint.setShader(null);
+        npPaint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.NORMAL));
+        npPaint.setTextSize(40 * k);
+        npPaint.setColor(0xD9E2F4EE);
+        if (line1 != null && !line1.isEmpty()) {
+            String l = npPaint.measureText(line1) > maxW ? fit(line1, npPaint, maxW) : line1;
+            c.drawText(l, cx, top + 340 * k, npPaint);
+        }
+        if (line2 != null && !line2.isEmpty()) {
+            String l = npPaint.measureText(line2) > maxW ? fit(line2, npPaint, maxW) : line2;
+            c.drawText(l, cx, top + 398 * k, npPaint);
+        }
+        npPaint.setTextAlign(Paint.Align.LEFT);
+    }
+
+    // ------------------------------------------------------------------ the slab's list face (Lampa history)
+
+    private final Paint listTitle = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
+    private final Paint listMeta = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
+    private final Paint listMono = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
+    private final Paint listFill = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint listStroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint listBitmap = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
+    private final Matrix listMatrix = new Matrix();
+    private final RectF listPoster = new RectF();
+    private final RectF listRing = new RectF();   // not `rect`: slabRect() hands out `rect` as the slab itself
+    private final Typeface listBold = Typeface.create(Typeface.DEFAULT, Typeface.BOLD);
+    private LinearGradient listHeadGrad;
+    private float listHeadK;
+
+    /** Poster `i`'s place on the slab's list (the clock look's Movies and Shows tabs). */
+    static void slabPosterRect(RectF out, float k, RectF slab, int i) {
+        float cw = PosterArt.W * k, gap = 28 * k;
+        float x = slab.left + 64 * k + i * (cw + gap), y = slab.top + 160 * k;
+        out.set(x, y, x + cw, y + PosterArt.H * k);
+    }
+
+    /**
+     * The slab's list face (the Movies and Shows tabs in the clock look): a mint caption and a green gradient heading
+     * at the top, then up to six 2:3 posters with their titles and details below. The texts come already cut to the
+     * poster's width; a poster that isn't in yet shows a glass tile with the title's first letter. The poster under
+     * the focus (`focused`, with the focus spring's `focus` 0..1) grows a little and gets the white glow ring: OK
+     * opens it in Lampa.
+     */
+    void drawSlabRecents(Canvas c, float k, RectF slab, String title, String caption,
+            String[] titles, String[] metas, Bitmap[] posters, PosterArt art, int count, int focused, float focus) {
+        float left = slab.left + 64 * k, top = slab.top;
+        npLabel.setTypeface(listBold);
+        npLabel.setTextSize(24 * k);
+        npLabel.setLetterSpacing(0.14f);
+        npLabel.setColor(0xCC8FF5CF);
+        npLabel.setTextAlign(Paint.Align.LEFT);
+        c.drawText(caption, left, top + 56 * k, npLabel);
+        npLabel.setLetterSpacing(0f);
+        if (listHeadGrad == null || listHeadK != k) {
+            listHeadGrad = new LinearGradient(left, 0, left + 620 * k, 0,
+                    new int[] {0xFFEFFFF8, 0xFFB8F8D6, 0xFF6FEFC0}, new float[] {0f, 0.55f, 1f}, Shader.TileMode.CLAMP);
+            listHeadK = k;
+        }
+        npPaint.setTypeface(clockFace);
+        npPaint.setTextSize(64 * k);
+        npPaint.setTextAlign(Paint.Align.LEFT);
+        npPaint.setShader(listHeadGrad);
+        c.drawText(title, left, top + 128 * k, npPaint);
+        npPaint.setShader(null);
+
+        float cw = PosterArt.W * k, ch = PosterArt.H * k, y = top + 160 * k, r = 20 * k;
+        listTitle.setTypeface(listBold);
+        listTitle.setTextSize(28 * k);
+        listMeta.setTypeface(Typeface.DEFAULT);
+        listMeta.setTextSize(22 * k);
+        listMeta.setColor(0xCCBFE0D6);
+        listMono.setTypeface(clockFace);
+        listMono.setTextSize(96 * k);
+        listMono.setColor(0x66D8FFF0);
+        listStroke.setStyle(Paint.Style.STROKE);
+        for (int i = 0; i < count && i < titles.length; i++) {
+            float f = i == focused ? Math.max(0f, Math.min(1f, focus)) : 0f;
+            slabPosterRect(listPoster, k, slab, i);
+            if (f > 0.005f) {
+                // Grow a touch and rise, around the poster's centre.
+                float s = 1 + 0.055f * f, cx = listPoster.centerX(), cy = listPoster.centerY() - 3 * k * f;
+                float hw = cw * s / 2, hh = ch * s / 2;
+                listPoster.set(cx - hw, cy - hh, cx + hw, cy + hh);
+                // White glow ring, as on the focused shelf tile.
+                listRing.set(listPoster);
+                float grow = 3 * k;
+                listRing.inset(-grow, -grow);
+                float rr = r + grow;
+                listStroke.setStrokeWidth(12 * k);
+                listStroke.setColor(argb(0.10f * f, 255, 255, 255));
+                c.drawRoundRect(listRing, rr, rr, listStroke);
+                listStroke.setStrokeWidth(6 * k);
+                listStroke.setColor(argb(0.22f * f, 235, 255, 250));
+                c.drawRoundRect(listRing, rr, rr, listStroke);
+                listStroke.setStrokeWidth(2.6f * k);
+                listStroke.setColor(argb(0.96f * f, 255, 255, 255));
+                c.drawRoundRect(listRing, rr, rr, listStroke);
+            }
+            float rr = r * (1 + 0.02f * f);
+            Bitmap b = posters != null && i < posters.length ? posters[i] : null;
+            BitmapShader posterShader = art == null ? null : art.shader(b);
+            if (posterShader != null) {
+                // Drawn through the picture's own shader in a rounded rectangle: smooth corners on every TV GPU.
+                listMatrix.setScale(listPoster.width() / b.getWidth(), listPoster.height() / b.getHeight());
+                listMatrix.postTranslate(listPoster.left, listPoster.top);
+                posterShader.setLocalMatrix(listMatrix);
+                listBitmap.setShader(posterShader);
+                c.drawRoundRect(listPoster, rr, rr, listBitmap);
+                listBitmap.setShader(null);
+            } else {
+                listFill.setShader(null);
+                listFill.setColor(0xFF103039);
+                c.drawRoundRect(listPoster, rr, rr, listFill);
+                String t = titles[i];
+                if (t != null && !t.isEmpty()) {
+                    listMono.setTextAlign(Paint.Align.CENTER);
+                    c.drawText(t, 0, 1, listPoster.centerX(), listPoster.centerY() + 34 * k, listMono);
+                    listMono.setTextAlign(Paint.Align.LEFT);
+                }
+            }
+            listStroke.setStrokeWidth(Math.max(1f, (1.5f + 0.8f * f) * k));
+            listStroke.setColor(f > 0.01f ? argb(0.27f + 0.45f * f, 255, 255, 255) : 0x45FFFFFF);
+            c.drawRoundRect(listPoster, rr, rr, listStroke);
+            String t = titles[i] == null ? "" : titles[i];
+            listTitle.setColor(f > 0.01f ? 0xFFFFFFFF : 0xF2F6FAF7);
+            c.drawText(t, left + i * (cw + 28 * k), y + ch + 40 * k, listTitle);
+            if (metas != null && i < metas.length && metas[i] != null && !metas[i].isEmpty()) {
+                listMeta.setColor(f > 0.01f ? 0xE6E8FFF6 : 0xCCBFE0D6);
+                c.drawText(metas[i], left + i * (cw + 28 * k), y + ch + 72 * k, listMeta);
+            }
+        }
+    }
+
+    private static final android.text.TextPaint ELLIPSIZE = new android.text.TextPaint(Paint.ANTI_ALIAS_FLAG);
+
+    /** `s` cut with an ellipsis to `maxW` in the style of `p`. */
+    private static String fit(String s, Paint p, float maxW) {
+        ELLIPSIZE.set(p);
+        return TextUtils.ellipsize(s, ELLIPSIZE, maxW, TextUtils.TruncateAt.END).toString();
+    }
+}
