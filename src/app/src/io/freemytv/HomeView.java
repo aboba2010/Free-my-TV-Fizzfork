@@ -2060,7 +2060,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         tmp.offset(0, 16 * k);
         shadow.setColor(0x73000204);
         shadows.draw(c, tmp, radius, SHADOW_BLUR * k, shadow);
-        scene.liquid(c, platterRect, radius, 0xFF062228, 0.40f, 0.04f, 40 * k, 30 * k, 0.80f, 1f);
+        scene.liquid(c, platterRect, radius, 0xFF062228, 0.40f, 0.04f, 32 * k, 12 * k, 0.80f, 1f);
         // Glassy top sheen, like the slab's.
         fill.setShader(new LinearGradient(0, platterRect.top, 0, platterRect.top + 100 * k, 0x3AFFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
         c.drawRoundRect(platterRect, radius, radius, fill);
@@ -2641,7 +2641,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         tmp.offset(0, drop);
         shadow.setColor(0x66000204);
         shadows.draw(c, tmp, radius, SHADOW_BLUR * k, shadow);
-        scene.liquid(c, r, radius, 0xFF08242A, 0.46f, 0.04f, 22 * k, 16 * k, 0.80f, 1f);
+        scene.liquid(c, r, radius, 0xFF08242A, 0.46f, 0.04f, 22 * k, 8 * k, 0.80f, 1f);
         fill.setShader(new LinearGradient(0, r.top, 0, r.top + 70 * k, 0x1FFFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
         c.drawRoundRect(r, radius, radius, fill);
         fill.setShader(null);
@@ -6143,7 +6143,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             shadow.setColor(Ui.alpha(0xFF000000, tone(0.1f, 0.3f) + tone(0.14f, 0.2f) * f));
             shadows.draw(c, tmp, rad, SHADOW_BLUR * k, shadow);
             // Liquid-glass circle: deep emerald tint with a bright rim (the focused one becomes the white tvOS pill).
-            scene.liquid(c, cell, rad, 0xFF07232A, 0.42f, 0.04f, 14 * k, 10 * k, 0.85f, 1 - f);
+            scene.liquid(c, cell, rad, 0xFF07232A, 0.42f, 0.04f, 14 * k, 5 * k, 0.85f, 1 - f);
             if (f > 0.01f) {
                 fill.setShader(null);
                 fill.setColor(Ui.alpha(0xFFFFFFFF, f));

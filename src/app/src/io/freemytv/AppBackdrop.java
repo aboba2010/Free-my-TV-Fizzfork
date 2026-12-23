@@ -20,10 +20,10 @@ final class AppBackdrop {
     private AppBackdrop() {}
 
     private static final String[] KEYS = {"twitch", "play", "ytmusic", "youtube", "lampa"};
-    /** Decoded wallpapers: the focus usually moves between neighbours, so the last three stay in memory. */
+    /** Decoded 1920×1080 wallpapers (8 MB each): the one fading out and the one fading in stay in memory. */
     private static final LinkedHashMap<String, Bitmap> BITMAPS = new LinkedHashMap<String, Bitmap>(4, 0.75f, true) {
         @Override protected boolean removeEldestEntry(Map.Entry<String, Bitmap> eldest) {
-            return size() > 3;
+            return size() > 2;
         }
     };
     private static final Map<String, int[]> GLASS = new HashMap<>(), FROST = new HashMap<>();

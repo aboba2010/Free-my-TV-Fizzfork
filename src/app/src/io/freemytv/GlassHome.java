@@ -316,7 +316,8 @@ final class GlassHome {
             c.drawRoundRect(haloRect, rad + out, rad + out, halo);
         }
         // Liquid glass, reading the background image set on the scene; tinted to the focused app's dark brand hue.
-        scene.liquid(c, slab, rad, theme.slabTint, 0.50f, 0.05f, 46 * k, 38 * k, 0.62f, 1f);
+        // Gentle edge bending only: a strong refraction melted the wallpaper behind the slab and showed its pixels.
+        scene.liquid(c, slab, rad, theme.slabTint, 0.50f, 0.05f, 34 * k, 14 * k, 0.62f, 1f);
         // Deepen it a little so the digits pop, like the dark field of the photo.
         fillPaint.setShader(new LinearGradient(0, slab.top, 0, slab.bottom, theme.shadeTop, theme.shadeBottom, Shader.TileMode.CLAMP));
         c.drawRoundRect(slab, rad, rad, fillPaint);
