@@ -20,6 +20,7 @@ import android.text.TextUtils;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -52,6 +53,21 @@ final class GlassHome {
     private final Paint bgPaint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
     private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    // Fast frosted glass: the pre-blurred wallpaper shown in the panel, then a tint over it. No AGSL shader here:
+    // the liquid RuntimeShader took tens of milliseconds per frame on the TV GPU and made every animation stutter.
+    private final Paint fastGlassPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
+    private final Matrix fastGlassMatrix = new Matrix();
+    private BitmapShader backdropShader;
+    private int screenW, screenH;
+    // The finished slab (halo, frosted wallpaper, brand tint, shade, sheen, rim) cached as a bitmap: the clock slab is
+    // static between app switches, so a focus spring inside the Lampa history tabs (which redraws the slab every
+    // frame) only has to blit it instead of blending several full-slab layers again. Rebuilt when the theme, size,
+    // position or frosted backdrop changes.
+    private Bitmap slabCache;
+    private String slabCacheKey = "";
+    private int backdropGen;
+    private final Paint slabCachePaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+    private final RectF slabCacheDst = new RectF();
     private final Paint clockPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
     private final Paint glyphGlow = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint orbGlow = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -68,9 +84,12 @@ final class GlassHome {
 
     private Bitmap bgCache;
     private int bgW, bgH;
-    private Bitmap digitsCache;
-    private String digitsKey;
-    private float digitsK;
+    /** Clock digit bitmaps per clock text, scale and theme (about 3 MB each): a few kept, shared by all instances. */
+    private static final Map<String, Bitmap> DIGITS = new LinkedHashMap<String, Bitmap>(8, 0.75f, true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<String, Bitmap> eldest) {
+            return size() > 8;
+        }
+    };
     private Typeface clockFace;
     private boolean blendOk = true;
 
@@ -304,7 +323,58 @@ final class GlassHome {
 
     private final RectF haloRect = new RectF();
 
-    void drawSlab(Canvas c, Scene scene, float k, RectF slab, Theme theme) {
+    /** The frosted-glass backdrop (the pre-blurred wallpaper as a shader) and the screen size it is mapped onto. */
+    void setBackdrop(BitmapShader shader, int w, int h) {
+        backdropShader = shader;
+        screenW = w;
+        screenH = h;
+        backdropGen++;
+    }
+
+    /**
+     * Frosted glass in any rounded rectangle: the blurred wallpaper at its real screen position, then a tint over it
+     * (and the whole panel at `alpha`). Cheap bitmap + colour draws, so it can be redrawn every frame.
+     */
+    void glassFill(Canvas c, RectF r, float rad, int tint, float tintAlpha, float alpha) {
+        if (alpha <= 0.004f) return;
+        int a = Math.round(255 * Math.max(0f, Math.min(1f, alpha)));
+        if (backdropShader != null && screenW > 0 && screenH > 0) {
+            fastGlassMatrix.setScale(screenW / (float) Backdrop.GW, screenH / (float) Backdrop.GH);
+            backdropShader.setLocalMatrix(fastGlassMatrix);
+            fastGlassPaint.setShader(backdropShader);
+            fastGlassPaint.setAlpha(a);
+            c.drawRoundRect(r, rad, rad, fastGlassPaint);
+            fastGlassPaint.setShader(null);
+        } else {
+            fastGlassPaint.setShader(null);
+            fastGlassPaint.setColor((tint & 0xFFFFFF) | (a << 24));
+            c.drawRoundRect(r, rad, rad, fastGlassPaint);
+        }
+        fastGlassPaint.setColor((tint & 0xFFFFFF) | (Math.round(a * Math.max(0f, Math.min(1f, tintAlpha))) << 24));
+        c.drawRoundRect(r, rad, rad, fastGlassPaint);
+        fastGlassPaint.setAlpha(255);
+    }
+
+    void drawSlab(Canvas c, float k, RectF slab, Theme theme) {
+        float m = 28 * k;   // room around the slab for the halo strokes
+        int bw = Math.round(slab.width() + 2 * m), bh = Math.round(slab.height() + 2 * m);
+        if (bw <= 0 || bh <= 0) return;
+        String key = theme.id + "|" + k + "|" + Math.round(slab.left) + "," + Math.round(slab.top) + "," + Math.round(slab.right)
+                + "," + Math.round(slab.bottom) + "|" + backdropGen + "|" + screenW + "x" + screenH;
+        if (slabCache == null || !key.equals(slabCacheKey) || slabCache.getWidth() != bw || slabCache.getHeight() != bh) {
+            Bitmap out = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888);
+            Canvas sc = new Canvas(out);
+            sc.translate(-slab.left + m, -slab.top + m);
+            drawSlabInto(sc, k, slab, theme);
+            slabCache = out;
+            slabCacheKey = key;
+        }
+        slabCacheDst.set(slab.left - m, slab.top - m, slab.left - m + bw, slab.top - m + bh);
+        c.drawBitmap(slabCache, null, slabCacheDst, slabCachePaint);
+    }
+
+    /** Paints the slab itself (without digits or posters) into `c`. */
+    private void drawSlabInto(Canvas c, float k, RectF slab, Theme theme) {
         float rad = SLAB_RAD * k;
         // Soft dark halo: a few widening translucent strokes instead of a blurred shadow (cheap on the TV GPU).
         halo.setColor(0x3A000406);
@@ -315,9 +385,8 @@ final class GlassHome {
             haloRect.inset(-out + 4 * k, -out + 4 * k);
             c.drawRoundRect(haloRect, rad + out, rad + out, halo);
         }
-        // Liquid glass, reading the background image set on the scene; tinted to the focused app's dark brand hue.
-        // Gentle edge bending only: a strong refraction melted the wallpaper behind the slab and showed its pixels.
-        scene.liquid(c, slab, rad, theme.slabTint, 0.50f, 0.05f, 34 * k, 14 * k, 0.62f, 1f);
+        // Frosted glass: the blurred wallpaper in the slab, tinted to the focused app's dark brand hue.
+        glassFill(c, slab, rad, theme.slabTint, 0.50f, 1f);
         // Deepen it a little so the digits pop, like the dark field of the photo.
         fillPaint.setShader(new LinearGradient(0, slab.top, 0, slab.bottom, theme.shadeTop, theme.shadeBottom, Shader.TileMode.CLAMP));
         c.drawRoundRect(slab, rad, rad, fillPaint);
@@ -349,22 +418,33 @@ final class GlassHome {
 
     private Bitmap digits(float k, String text, Theme theme) {
         String key = text + "|" + Math.round(k * 1000) + "|" + theme.id;
-        if (digitsCache != null && key.equals(digitsKey) && digitsK == k) return digitsCache;
+        synchronized (DIGITS) {
+            Bitmap cached = DIGITS.get(key);
+            if (cached != null) return cached;
+        }
         float H = CLOCK_H * k;
         float top = CLOCK_TOP * k;
         int x0 = Math.round(SLAB_L * k), x1 = Math.round(SLAB_R * k);
         int y0 = Math.round((CLOCK_TOP - 26) * k), y1 = Math.round((CLOCK_TOP + CLOCK_H + 26) * k);
         int bw = Math.max(1, x1 - x0), bh = Math.max(1, y1 - y0);
-        // The old bitmap isn't recycled here: the GPU may still be showing it in the frame being drawn; it is collected.
-        digitsCache = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888);
-        Canvas sc = new Canvas(digitsCache);
+        Bitmap out = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888);
+        Canvas sc = new Canvas(out);
         sc.translate(-x0, -y0);
         sc.save();
         drawDigits(sc, k, SLAB_L * k + (SLAB_R - SLAB_L) * k / 2f, top, H, text, theme);
         sc.restore();
-        digitsKey = key;
-        digitsK = k;
-        return digitsCache;
+        synchronized (DIGITS) {
+            Bitmap raced = DIGITS.get(key);
+            if (raced != null) return raced;
+            DIGITS.put(key, out);
+        }
+        return out;
+    }
+
+    /** Draws the clock of `theme` now (off the UI thread on a spare GlassHome instance): the switch is then instant. */
+    void warmDigits(float k, String text, Theme theme) {
+        if (k <= 0 || text == null || text.isEmpty()) return;
+        digits(k, text, theme);
     }
 
     /** Draws the digits with glow, the theme's gradient, gloss and the pearl orbs; `cx` is the centre, `top` the ink top. */
@@ -689,15 +769,14 @@ final class GlassHome {
         float bw = 7 * k, gap = 7 * k, total = bars * bw + (bars - 1) * gap;
         float left = cell.centerX() - total / 2f, foot = cell.top - 8 * k, maxH = 46 * k;
         float barA = a;
-        int r0 = (color >> 16) & 255, g0 = (color >> 8) & 255, b0 = color & 255;
+        // one gradient for all seven bars (made per frame, like before, but not seven shaders every frame)
+        int topC = argb(0.92f * barA, 236, 255, 248), botC = argb(0.92f * barA, 86, 226, 204);
+        fxFill.setShader(new LinearGradient(0, foot - maxH, 0, foot, topC, botC, Shader.TileMode.CLAMP));
         for (int i = 0; i < bars; i++) {
             float w1 = 0.5f + 0.5f * (float) Math.sin(t * BAR_SPEED[i] + BAR_PHASE[i]);
             float w2 = 0.5f + 0.5f * (float) Math.sin(t * BAR_SPEED[i] * 0.53f + BAR_PHASE[i] * 1.9f);
             float h = (9 + (maxH - 9) * (0.25f + 0.75f * (w1 * 0.65f + w2 * 0.35f))) * k * (0.55f + 0.45f * a);
             float x = left + i * (bw + gap);
-            // pale mint at the top fading to a saturated cyan-mint at the foot
-            int top = argb(0.92f * barA, 236, 255, 248), bot = argb(0.92f * barA, 86, 226, 204);
-            fxFill.setShader(new LinearGradient(0, foot - h, 0, foot, top, bot, Shader.TileMode.CLAMP));
             c.drawRoundRect(x, foot - h, x + bw, foot, bw / 2f, bw / 2f, fxFill);
         }
         fxFill.setShader(null);

@@ -3,12 +3,16 @@ package io.freemytv;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.BitmapShader;
+import android.graphics.Shader;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * The per-app wallpapers of the glass clock look (assets/backdrops/<key>.jpg, drawn by make_app_backdrops.py):
@@ -29,6 +33,8 @@ final class AppBackdrop {
         }
     };
     private static final Map<String, int[]> GLASS = new HashMap<>(), FROST = new HashMap<>();
+    private static final Map<String, BitmapShader> GLASS_SHADERS = new HashMap<>();
+    private static final Set<String> LOADING = new HashSet<>();
     /** One background thread prepares wallpapers and glass copies ahead of the focus, so switching never hitches. */
     private static final java.util.concurrent.ExecutorService PRELOAD =
             java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
@@ -81,6 +87,7 @@ final class AppBackdrop {
             for (String k : KEYS) {
                 glass(app, k);
                 frost(app, k);
+                glassShader(app, k);
             }
         });
     }
@@ -88,8 +95,41 @@ final class AppBackdrop {
     /** Background: decodes one wallpaper ahead of the focus (its neighbours are asked for when the focus moves). */
     static void prefetch(Context c, String key) {
         if (!has(key)) return;
+        synchronized (BITMAPS) {
+            if (BITMAPS.containsKey(key) || !LOADING.add(key)) return;
+        }
         final Context app = c.getApplicationContext();
-        PRELOAD.execute(() -> bitmap(app, key));
+        PRELOAD.execute(() -> {
+            try {
+                bitmap(app, key);
+            } finally {
+                synchronized (BITMAPS) {
+                    LOADING.remove(key);
+                }
+            }
+        });
+    }
+
+    /**
+     * The pre-blurred wallpaper as a ready BitmapShader (960×540, linear filtering), cached per app: the liquid glass
+     * can switch its image by swapping shaders, with no pixel upload on the UI thread.
+     */
+    static BitmapShader glassShader(Context c, String key) {
+        if (!has(key)) return null;
+        synchronized (GLASS_SHADERS) {
+            BitmapShader s = GLASS_SHADERS.get(key);
+            if (s != null) return s;
+        }
+        int[] px = glass(c, key);
+        if (px == null) return null;
+        Bitmap b = Bitmap.createBitmap(Backdrop.GW, Backdrop.GH, Bitmap.Config.ARGB_8888);
+        b.setPixels(px, 0, Backdrop.GW, 0, 0, Backdrop.GW, Backdrop.GH);
+        BitmapShader s = new BitmapShader(b, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+        s.setFilterMode(BitmapShader.FILTER_MODE_LINEAR);
+        synchronized (GLASS_SHADERS) {
+            GLASS_SHADERS.put(key, s);
+        }
+        return s;
     }
 
     /** The pre-blurred glass copy of the wallpaper at Backdrop.GW × GH, cached per app. */

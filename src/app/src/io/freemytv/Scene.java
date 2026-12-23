@@ -181,6 +181,20 @@ final class Scene {
         if (liquid != null) liquid.setFloatUniform("mixB", glassMix);
     }
 
+    /**
+     * Liquid glass from ready-made shaders (pre-blurred wallpapers kept as BitmapShaders): switching the glass image
+     * is then just a shader swap with no pixel upload on the UI thread, so rapid app switching stays smooth.
+     */
+    void setGlassShaders(BitmapShader a, BitmapShader b) {
+        if (liquid == null || a == null) return;
+        imageGlass = true;
+        glassMix = 0;
+        liquid.setInputShader("imageA", a);
+        liquid.setInputShader("imageB", b != null ? b : a);
+        liquid.setFloatUniform("mixB", 0);
+        liquid.setFloatUniform("imageScale", (float) Backdrop.GW / w, (float) Backdrop.GH / h);
+    }
+
     /** The liquid glass goes back to the frosted aurora. */
     void clearGlass() {
         if (!imageGlass) return;

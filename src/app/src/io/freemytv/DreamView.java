@@ -107,6 +107,7 @@ final class DreamView extends View implements Choreographer.FrameCallback, HomeD
     private final Scene scene = new Scene(true);
     private final GlassHome glassHome;
     private int[] saverGlassPx, saverFrostPx;
+    private BitmapShader saverShader;
     private String badgeDate = "", badgeSub = "", badgeSubKey = "";
     private final RectF saverSlab = new RectF(), pillRect = new RectF();
     private final Paint pillFill = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -273,7 +274,12 @@ final class DreamView extends View implements Choreographer.FrameCallback, HomeD
             glassHome.fillImage(saverGlassPx, Backdrop.GW, Backdrop.GH);
             saverFrostPx = new int[Backdrop.FW * Backdrop.FH];
             glassHome.fillImage(saverFrostPx, Backdrop.FW, Backdrop.FH);
+            android.graphics.Bitmap b = android.graphics.Bitmap.createBitmap(Backdrop.GW, Backdrop.GH, android.graphics.Bitmap.Config.ARGB_8888);
+            b.setPixels(saverGlassPx, 0, Backdrop.GW, 0, 0, Backdrop.GW, Backdrop.GH);
+            saverShader = new BitmapShader(b, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+            saverShader.setFilterMode(BitmapShader.FILTER_MODE_LINEAR);
         }
+        glassHome.setBackdrop(saverShader, w, h);
         scene.setGlassImages(saverGlassPx, null);
         scene.setFrost(saverFrostPx);
         scene.setGlassMix(0);
@@ -881,7 +887,7 @@ final class DreamView extends View implements Choreographer.FrameCallback, HomeD
         canvas.save();
         canvas.translate(dx, dy);
         saverSlab.set(glassHome.slabRect(k));
-        glassHome.drawSlab(canvas, scene, k, saverSlab, GlassHome.EMERALD);
+        glassHome.drawSlab(canvas, k, saverSlab, GlassHome.EMERALD);
         glassHome.drawDigits(canvas, k, saverSlab, clock, GlassHome.EMERALD);
         glassHome.drawBadge(canvas, k, (GlassHome.SLAB_R - 36) * k, (GlassHome.SLAB_B - 30) * k, badgeDate, badgeSub);
         drawSaverPills(canvas);

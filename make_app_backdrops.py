@@ -398,10 +398,31 @@ def lampa():
     return finish(img, 0.62, rgb("#07030f")).convert("L").convert("RGB")
 
 
+def with_veils(img):
+    """Bakes the soft dark top/bottom veils into the wallpaper (keeps the header, tabs and shelf readable)."""
+    arr = np.asarray(img).astype(np.float32)
+    h = arr.shape[0]
+    y = np.arange(h, dtype=np.float32)
+    top = np.zeros(h, np.float32)
+    m = y <= 260
+    f = np.clip(y / 260.0, 0, 1)
+    a = np.where(f <= 0.52, 0xAA + (0x72 - 0xAA) * (f / 0.52), 0x72 * (1 - (f - 0.52) / 0.48))
+    top[m] = np.clip(a[m], 0, 255) / 255.0
+    bot = np.zeros(h, np.float32)
+    b0 = h - 300
+    g = np.clip((y - b0) / 300.0, 0, 1)
+    a2 = np.where(g <= 0.55, 0x40 * (g / 0.55), 0x40 + (0x8C - 0x40) * ((g - 0.55) / 0.45))
+    bot[y >= b0] = np.clip(a2[y >= b0], 0, 255) / 255.0
+    alpha = np.maximum(top, bot)[:, None, None]
+    col = np.array([0.0, 5.0, 6.0], np.float32)[None, None, :]
+    arr[:, :, :3] = arr[:, :, :3] * (1 - alpha) + col * alpha
+    return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), "RGB")
+
+
 def main():
     os.makedirs(OUT, exist_ok=True)
     for key, fn in (("twitch", twitch), ("play", play), ("ytmusic", ytmusic), ("youtube", youtube), ("lampa", lampa)):
-        img = fn()
+        img = with_veils(fn())
         path = os.path.join(OUT, key + ".jpg")
         img.save(path, "JPEG", quality=95, subsampling=0, optimize=True)
         # Frosted glass copy for the panels in front of the wallpaper: a real Gaussian blur of the full 1920×1080
