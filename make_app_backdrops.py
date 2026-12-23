@@ -7,9 +7,10 @@ Output: src/app/assets/backdrops/<key>.jpg (1280x720).
 """
 import math
 import os
+import sys
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 W, H, S = 1920, 1080, 2
 SW, SH = W * S, H * S
@@ -398,7 +399,243 @@ def lampa():
     return finish(img, 0.62, rgb("#07030f")).convert("L").convert("RGB")
 
 
-def with_veils(img):
+# ------------------------------------------------------------------ space backdrops (Movies / Shows tabs)
+
+def _fbm(rng, w, h, octaves=5, base=4, persistence=0.55):
+    """Smooth fractal noise field in 0..1 (random grids resized bicubically, a few octaves)."""
+    total = np.zeros((h, w), np.float32)
+    amp, norm = 1.0, 0.0
+    for o in range(octaves):
+        gw = max(2, base * (2 ** o))
+        gh = max(2, int(round(gw * h / w)))
+        g = rng.random((gh, gw)).astype(np.float32)
+        up = np.asarray(Image.fromarray((g * 255).astype(np.uint8), "L").resize((w, h), Image.BICUBIC), np.float32) / 255.0
+        total += up * amp
+        norm += amp
+        amp *= persistence
+    return total / norm
+
+
+def _space_base(top, mid, bot):
+    """Deep space base: float array (SH, SW, 3) in 0..1."""
+    arr = np.asarray(base_image(top, mid, bot)).astype(np.float32) / 255.0
+    return arr
+
+
+def _add_nebula(arr, rng, cx, cy, rx, ry, color, intensity=0.5, angle=0.0, contrast=1.7, wisp=0.62):
+    """Adds a wispy cloud of `color` (RGB 0..255) to the float arr. Centre in normalised x / y; radii in width units."""
+    nw, nh = 480, 270
+    yy, xx = np.mgrid[0:nh, 0:nw].astype(np.float32)
+    x = (xx + 0.5) / nw
+    y = (yy + 0.5) / nh * (SH / SW)
+    dx = x - cx
+    dy = y - cy * (SH / SW)
+    ca, sa = math.cos(angle), math.sin(angle)
+    u = dx * ca + dy * sa
+    v = -dx * sa + dy * ca
+    d = np.sqrt((u / rx) ** 2 + (v / ry) ** 2)
+    mask = np.exp(-2.0 * d * d)
+    n = _fbm(rng, nw, nh, octaves=5, base=4)
+    n = (n - n.min()) / max(1e-6, n.max() - n.min())
+    cloud = np.clip((n - 0.5) * contrast + 0.5, 0, 1) ** 1.45
+    layer = mask * ((1 - wisp) + wisp * cloud * 1.35) * intensity
+    up = np.asarray(Image.fromarray((np.clip(layer, 0, 1) * 255).astype(np.uint8), "L").resize((SW, SH), Image.BICUBIC), np.float32) / 255.0
+    c = np.array(color, np.float32) / 255.0
+    arr += up[:, :, None] * c[None, None, :]
+
+
+def _add_stars(arr, rng, count, brightness=0.55, size=1.0, region=None, tint=0.2):
+    """Adds `count` gaussian stars into the float arr (0..1). Most are tiny, a few are larger and brighter."""
+    h, w = arr.shape[:2]
+    for _ in range(count):
+        x, y = rng.uniform(0, 1), rng.uniform(0, 1)
+        if region is not None and not region(x, y):
+            continue
+        mag = (0.22 + 0.78 * rng.random() ** 2.2) * brightness
+        rad = (0.85 + 3.1 * rng.random() ** 4.5) * size * (w / 3840.0)
+        px, py = x * w, y * h
+        half = int(rad * 3.2) + 2
+        x0, x1 = max(0, int(px) - half), min(w, int(px) + half + 1)
+        y0, y1 = max(0, int(py) - half), min(h, int(py) + half + 1)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        gy, gx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+        g = np.exp(-((gx - px) ** 2 + (gy - py) ** 2) / (2 * (rad * 0.62) ** 2)) * mag
+        t = rng.random()
+        if t < tint * 0.5:
+            col = (1.0, 0.80, 0.62)
+        elif t < tint:
+            col = (1.0, 0.76, 0.90)
+        elif t < tint + 0.55:
+            col = (0.68, 0.82, 1.0)
+        else:
+            col = (0.94, 0.96, 1.0)
+        for c in range(3):
+            arr[y0:y1, x0:x1, c] += g * col[c]
+
+
+def _circ_ring(cx, cy, r, width):
+    """A pixel-perfect circle ring mask (x, y normalised; r and width in width units)."""
+    rys = W / H
+    outer = ellipse_mask(cx, cy, r + width / 2, (r + width / 2) * rys)
+    inner = ellipse_mask(cx, cy, max(0.0001, r - width / 2), max(0.0001, r - width / 2) * rys)
+    return ImageChops.subtract(outer, inner)
+
+
+def _crescent(img, cx, cy, r, lit, edge, dark, shift=(0.52, -0.30), alpha=1.0):
+    """A lit crescent moon: disc of `lit`/`edge` (gradient) with an offset dark disc carved out of it."""
+    rys = W / H
+    m = ellipse_mask(cx, cy, r, r * rys)
+    img = fill_shape(img, m, edge, lit, None, 0.9, alpha)
+    m2 = ellipse_mask(cx + r * shift[0], cy + r * shift[1] * rys, r * 1.03, r * 1.03 * rys)
+    return fill_shape(img, m2, dark, dark, None, 0.0, alpha)
+
+
+def circ_ring(img, cx, cy, r, width, c1, c2=None, alpha=1.0, arc=None, blur=0.0):
+    """Like ring(), but a true pixel circle (x and y normalised; r and width in width units). PIL arc angles:
+    0 = right, 90 = bottom, 180 = left, 270 = top."""
+    m = Image.new("L", (SW, SH), 0)
+    d = ImageDraw.Draw(m)
+    rys = W / H
+    box = [(cx - r) * SW, (cy - r * rys) * SH, (cx + r) * SW, (cy + r * rys) * SH]
+    start, end = (arc if arc else (0, 360))
+    d.arc(box, start, end, fill=255, width=max(1, int(width * SW)))
+    if blur > 0:
+        m = m.filter(ImageFilter.GaussianBlur(blur * SW))
+    if alpha < 1.0:
+        m = m.point(lambda v: int(v * alpha))
+    return fill_shape(img, m, c1, c2 or c1)
+
+
+def _limb_planet(img, cx, cy, r, rim, atmo, dark, light_angle=0.8, rim_arc=(150, 330), rim_width=0.013):
+    """Huge planet limb (a pixel-perfect circle, centre possibly off-screen), lit from the top rim: dark gradient
+    body, bright atmosphere arc and soft glow."""
+    rys = W / H
+    # soft atmosphere halo around the whole limb
+    img = glow(img, cx, cy, r * 1.18, r * 1.18 * rys, atmo, 0.55, 2.6)
+    m = ellipse_mask(cx, cy, r, r * rys)
+    img = fill_shape(img, m, rim, dark, None, light_angle, 1.0)
+    # atmosphere arc on the lit rim (soft underneath, crisp on top)
+    img = circ_ring(img, cx, cy, r, rim_width * 2.6, atmo, rim, 0.55, rim_arc, 0.012)
+    img = circ_ring(img, cx, cy, r, rim_width * 0.9, rim, rim, 0.95, rim_arc, 0.0015)
+    return img
+
+
+def _comet(img, x0, y0, x1, y1, color, width=0.006, alpha=0.9):
+    """A shooting star / comet: a fading tail from (x0, y0) to a bright head at (x1, y1)."""
+    pts = [(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t) for t in np.linspace(0, 1, 24)]
+    for i in range(len(pts) - 1):
+        k = (i + 1) / (len(pts) - 1)
+        img = line(img, pts[i:i + 2], width * (0.15 + 0.85 * k), color, alpha * k * 0.62)
+    img = glow(img, x1, y1, 0.022, 0.022, color, alpha, 2.2)
+    return sparkles(img, [(x1, y1, 0.016, 0.0)], color, alpha)
+
+
+def _to_image(arr):
+    return Image.fromarray(np.clip(arr * 255.0, 0, 255).astype(np.uint8), "RGB")
+
+
+def space_movies():
+    """Movies tab: an orbital view - icy blue / cyan nebula, dense stars, a crescent moon and a glowing planet limb
+    rising from the top right (seen mostly through the frosted glass)."""
+    rng = np.random.default_rng(1101)
+    arr = _space_base("#01030c", "#050b20", "#020510")
+    # nebula clouds: cool blues, cyan and a violet wash
+    _add_nebula(arr, rng, 0.16, 0.08, 0.42, 0.24, (36, 110, 235), 0.55, angle=-0.35)
+    _add_nebula(arr, rng, 0.26, 0.16, 0.30, 0.20, (40, 190, 235), 0.34, angle=0.25)
+    _add_nebula(arr, rng, 0.82, 0.22, 0.40, 0.30, (70, 80, 220), 0.50, angle=0.4)
+    _add_nebula(arr, rng, 0.06, 0.86, 0.36, 0.26, (30, 90, 190), 0.42, angle=0.2)
+    _add_nebula(arr, rng, 0.94, 0.92, 0.36, 0.26, (40, 150, 210), 0.38, angle=-0.3)
+    _add_nebula(arr, rng, 0.50, 0.48, 0.50, 0.34, (78, 56, 200), 0.34, angle=0.15)
+    _add_nebula(arr, rng, 0.50, 0.52, 0.34, 0.24, (95, 150, 255), 0.26, angle=-0.2)
+    # stars everywhere; a denser "milky" band across the top
+    _add_stars(arr, rng, 2400, 0.85, 1.05)
+    _add_stars(arr, rng, 650, 0.78, 1.05, lambda x, y: abs((y - 0.06) - 0.10 * (x - 0.5)) < 0.085)
+    _add_stars(arr, rng, 150, 1.0, 2.0)
+    img = _to_image(arr)
+    # soft cosmic haze highlights
+    img = glow(img, 0.62, 0.12, 0.16, 0.10, (120, 190, 255), 0.5, 2.6)
+    img = glow(img, 0.14, 0.10, 0.12, 0.08, (90, 170, 255), 0.45, 2.8)
+    # the planet limb rising from the top right corner (rim arcs across the top strip)
+    img = _limb_planet(img, 1.06, 1.36, 0.72, (96, 172, 246), (50, 120, 255), (4, 10, 30), 0.55, (178, 292), 0.016)
+    # thin secondary rim line for a glassy atmosphere
+    img = circ_ring(img, 1.06, 1.36, 0.706, 0.003, (215, 240, 255), None, 0.55, (186, 270), 0.004)
+    # crescent moon
+    img = _crescent(img, 0.585, 0.062, 0.046, (236, 244, 255), (255, 255, 255), (7, 12, 34), (0.52, -0.30))
+    img = glow(img, 0.57, 0.085, 0.07, 0.07, (150, 200, 255), 0.35, 2.6)
+    # shooting star in the open top strip
+    img = _comet(img, 0.36, 0.020, 0.455, 0.098, (225, 240, 255), 0.0055, 0.9)
+    # bright hero stars with 4-point flares
+    img = sparkles(img, [(0.75, 0.048, 0.011, 0.2), (0.47, 0.032, 0.008, 0.5), (0.69, 0.128, 0.007, 0.1),
+                         (0.935, 0.075, 0.009, 0.35), (0.335, 0.118, 0.007, 0.4), (0.985, 0.30, 0.008, 0.2),
+                         (0.018, 0.44, 0.008, 0.3), (0.035, 0.80, 0.009, 0.1), (0.96, 0.82, 0.008, 0.5)], (236, 245, 255), 0.9)
+    return finish(img, 0.5, rgb("#01030a"))
+
+
+def space_shows():
+    """Shows tab: a violet / magenta / teal nebula, dense stars, a bright star cluster, a ringed planet in the top
+    strip and a violet planet limb at the bottom left."""
+    rng = np.random.default_rng(2202)
+    arr = _space_base("#050310", "#110a2b", "#050312")
+    _add_nebula(arr, rng, 0.28, 0.10, 0.42, 0.26, (190, 70, 230), 0.50, angle=0.35)
+    _add_nebula(arr, rng, 0.66, 0.12, 0.36, 0.24, (40, 190, 210), 0.38, angle=-0.3)
+    _add_nebula(arr, rng, 0.88, 0.34, 0.36, 0.28, (230, 70, 160), 0.42, angle=0.2)
+    _add_nebula(arr, rng, 0.10, 0.70, 0.36, 0.30, (80, 90, 230), 0.44, angle=-0.25)
+    _add_nebula(arr, rng, 0.86, 0.86, 0.38, 0.28, (150, 70, 220), 0.42, angle=0.35)
+    _add_nebula(arr, rng, 0.50, 0.50, 0.52, 0.36, (110, 60, 210), 0.34, angle=0.1)
+    _add_nebula(arr, rng, 0.55, 0.46, 0.34, 0.24, (210, 80, 180), 0.24, angle=-0.15)
+    _add_stars(arr, rng, 2400, 0.85, 1.05)
+    _add_stars(arr, rng, 650, 0.78, 1.05, lambda x, y: abs((y - 0.07) - 0.12 * (0.5 - x)) < 0.09)
+    _add_stars(arr, rng, 150, 1.0, 2.0)
+    img = _to_image(arr)
+    img = glow(img, 0.34, 0.11, 0.16, 0.10, (255, 150, 240), 0.55, 2.6)
+    img = glow(img, 0.72, 0.14, 0.15, 0.09, (120, 230, 255), 0.45, 2.7)
+    # ringed planet in the top strip, centre-left of the open space
+    pcx, pcy, pr = 0.585, 0.050, 0.050
+    # planet's glow and body
+    img = glow(img, pcx, pcy, 0.085, 0.085, (190, 120, 255), 0.55, 2.5)
+    # back half of the rings: a tilted ellipse ring drawn with a thin ribbon-like polygon via polygon masks
+    for rr, ww, a1 in ((pr * 1.62, pr * 0.100, 0.55), (pr * 1.42, pr * 0.070, 0.42)):
+        m_out = ellipse_mask(pcx, pcy, rr + ww / 2, (rr + ww / 2) * 0.30, rot=-0.38)
+        m_in = ellipse_mask(pcx, pcy, rr - ww / 2, (rr - ww / 2) * 0.30, rot=-0.38)
+        ringm = ImageChops.subtract(m_out, m_in)
+        # the far (upper) half first; the near half is redrawn over the planet afterwards
+        half = Image.new("L", (SW, SH), 0)
+        ImageDraw.Draw(half).rectangle([0, 0, SW, int(pcy * SH)], fill=255)
+        far = ImageChops.multiply(ringm, half)
+        img = fill_shape(img, far, (236, 214, 255), (170, 130, 255), None, 0.0, a1)
+    # body: pale lavender to deep violet, lit from the upper left
+    body = ellipse_mask(pcx, pcy, pr, pr * W / H)
+    img = fill_shape(img, body, (244, 228, 255), (86, 46, 170), (20, 10, 52), 1.15, 1.0)
+    # faint bands
+    for k, yy in enumerate((-0.30, -0.05, 0.22)):
+        band = ImageChops.multiply(body, Image.new("L", (SW, SH), 0))
+        bm = ellipse_mask(pcx, pcy + pr * W / H * yy, pr * 1.02, pr * W / H * 0.11, rot=-0.10)
+        band = ImageChops.multiply(body, bm)
+        img = fill_shape(img, band, (255, 240, 255), (210, 180, 255), None, 0.0, 0.22)
+    # near half of the rings over the planet
+    for rr, ww, a1 in ((pr * 1.62, pr * 0.100, 0.78), (pr * 1.42, pr * 0.070, 0.58)):
+        m_out = ellipse_mask(pcx, pcy, rr + ww / 2, (rr + ww / 2) * 0.30, rot=-0.38)
+        m_in = ellipse_mask(pcx, pcy, rr - ww / 2, (rr - ww / 2) * 0.30, rot=-0.38)
+        ringm = ImageChops.subtract(m_out, m_in)
+        half = Image.new("L", (SW, SH), 0)
+        ImageDraw.Draw(half).rectangle([0, int(pcy * SH), SW, SH], fill=255)
+        near = ImageChops.multiply(ringm, half)
+        img = fill_shape(img, near, (255, 236, 255), (200, 160, 255), None, 0.0, a1)
+    # planet limb bottom left
+    img = _limb_planet(img, -0.06, 1.38, 0.70, (150, 96, 236), (140, 70, 255), (10, 5, 32), -0.6, (246, 356), 0.016)
+    img = circ_ring(img, -0.06, 1.38, 0.686, 0.003, (240, 210, 255), None, 0.55, (250, 344), 0.004)
+    # bright star cluster sparkles
+    img = glow(img, 0.46, 0.045, 0.08, 0.06, (255, 210, 255), 0.55, 2.4)
+    img = sparkles(img, [(0.46, 0.045, 0.013, 0.2), (0.43, 0.078, 0.008, 0.5), (0.50, 0.082, 0.009, 0.1),
+                         (0.39, 0.040, 0.007, 0.3), (0.76, 0.050, 0.011, 0.4), (0.885, 0.092, 0.008, 0.15),
+                         (0.30, 0.130, 0.007, 0.5), (0.985, 0.24, 0.008, 0.25), (0.016, 0.48, 0.008, 0.1),
+                         (0.965, 0.78, 0.009, 0.4), (0.03, 0.88, 0.008, 0.2)], (255, 240, 255), 0.9)
+    img = _comet(img, 0.27, 0.022, 0.345, 0.088, (255, 235, 255), 0.005, 0.85)
+    return finish(img, 0.5, rgb("#04020c"))
+
+
+def with_veils(img, strength=1.0):
     """Bakes the soft dark top/bottom veils into the wallpaper (keeps the header, tabs and shelf readable)."""
     arr = np.asarray(img).astype(np.float32)
     h = arr.shape[0]
@@ -413,7 +650,7 @@ def with_veils(img):
     g = np.clip((y - b0) / 300.0, 0, 1)
     a2 = np.where(g <= 0.55, 0x40 * (g / 0.55), 0x40 + (0x8C - 0x40) * ((g - 0.55) / 0.45))
     bot[y >= b0] = np.clip(a2[y >= b0], 0, 255) / 255.0
-    alpha = np.maximum(top, bot)[:, None, None]
+    alpha = np.maximum(top, bot)[:, None, None] * strength
     col = np.array([0.0, 5.0, 6.0], np.float32)[None, None, :]
     arr[:, :, :3] = arr[:, :, :3] * (1 - alpha) + col * alpha
     return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), "RGB")
@@ -421,16 +658,21 @@ def with_veils(img):
 
 def main():
     os.makedirs(OUT, exist_ok=True)
-    for key, fn in (("twitch", twitch), ("play", play), ("ytmusic", ytmusic), ("youtube", youtube), ("lampa", lampa)):
-        img = with_veils(fn())
+    only = set(sys.argv[1:])
+    arts = (("twitch", twitch, 1.0), ("play", play, 1.0), ("ytmusic", ytmusic, 1.0), ("youtube", youtube, 1.0),
+            ("lampa", lampa, 1.0), ("space_movies", space_movies, 0.42), ("space_shows", space_shows, 0.42))
+    for key, fn, veil in arts:
+        if only and key not in only:
+            continue
+        img = with_veils(fn(), veil)
         path = os.path.join(OUT, key + ".jpg")
         img.save(path, "JPEG", quality=95, subsampling=0, optimize=True)
         # Frosted glass copy for the panels in front of the wallpaper: a real Gaussian blur of the full 1920×1080
-        # artwork (radius 32 px), kept at 960×540 for the liquid-glass shader to sample. No pixelation: it is blur.
+        # artwork (radius 32 px), kept at 960×540 for the frosted glass fill to sample. No pixelation: it is blur.
         glass = img.filter(ImageFilter.GaussianBlur(radius=32)).resize((960, 540), Image.LANCZOS)
         gpath = os.path.join(OUT, key + "_glass.jpg")
         glass.save(gpath, "JPEG", quality=92, subsampling=0, optimize=True)
-        print("%-8s %4d KB  (glass blur %3d KB)" % (key, os.path.getsize(path) // 1024, os.path.getsize(gpath) // 1024))
+        print("%-12s %4d KB  (glass blur %3d KB)" % (key, os.path.getsize(path) // 1024, os.path.getsize(gpath) // 1024))
 
 
 if __name__ == "__main__":

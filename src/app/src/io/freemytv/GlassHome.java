@@ -267,10 +267,20 @@ final class GlassHome {
         }
     }
 
-    /** The emerald look: the default background and the tabs that aren't an app's (Lampa history, now playing). */
+    /** The emerald look: the default background and the tabs that aren't an app's (now playing and the plain modes). */
     static final Theme EMERALD = new Theme("emerald",
             new int[] {0xFF148B79, 0xFF1E9E82, 0xFF3ABA8C, 0xFF5AD696, 0xFF7CECA2, 0xFFA4F8B2},
             0xFF6EF5A5, 0xFF04181A, 0x70031013, 0x26031013);
+
+    /** Movies tab: deep-space starlight (icy blue to white) on an indigo slab. */
+    static final Theme SPACE = new Theme("space",
+            new int[] {0xFF2A63C8, 0xFF3F80E8, 0xFF5AA6FA, 0xFF80C6FF, 0xFFB2E1FF, 0xFFEAF7FF},
+            0xFF6FD0FF, 0xFF050E26, 0x80030A1C, 0x33030A1C);
+
+    /** Shows tab: violet / magenta nebula light on a dark plum slab. */
+    static final Theme NEBULA = new Theme("nebula",
+            new int[] {0xFF5E2AC0, 0xFF7B3BDC, 0xFF9A52F2, 0xFFB96CFF, 0xFFD69BFF, 0xFFFFE3FF},
+            0xFFCF8CFF, 0xFF12072A, 0x800B0420, 0x330B0420);
 
     private static final Map<String, Theme> THEMES = new HashMap<>();
     static {
@@ -941,6 +951,13 @@ final class GlassHome {
     private final Typeface listBold = Typeface.create(Typeface.DEFAULT, Typeface.BOLD);
     private LinearGradient listHeadGrad;
     private float listHeadK;
+    private int listAccent, listHeadAccent;   // 0 = the emerald mint; a colour tints the list for the space tabs
+
+    /** The accent of the Lampa history list (caption and title): 0 keeps the emerald mint, the space theme's glow
+     *  tints it on the Movies / Shows tabs. */
+    void setListAccent(int color) {
+        listAccent = color;
+    }
 
     /** Poster `i`'s place on the slab's list (the clock look's Movies and Shows tabs). */
     static void slabPosterRect(RectF out, float k, RectF slab, int i) {
@@ -959,17 +976,23 @@ final class GlassHome {
     void drawSlabRecents(Canvas c, float k, RectF slab, String title, String caption,
             String[] titles, String[] metas, Bitmap[] posters, PosterArt art, int count, int focused, float focus) {
         float left = slab.left + 64 * k, top = slab.top;
+        int ar = (listAccent >> 16) & 255, ag = (listAccent >> 8) & 255, ab = listAccent & 255;
         npLabel.setTypeface(listBold);
         npLabel.setTextSize(24 * k);
         npLabel.setLetterSpacing(0.14f);
-        npLabel.setColor(0xCC8FF5CF);
+        npLabel.setColor(listAccent != 0 ? argb(0.86f, Math.min(255, ar + 60), Math.min(255, ag + 50), Math.min(255, ab + 40))
+                : 0xCC8FF5CF);
         npLabel.setTextAlign(Paint.Align.LEFT);
         c.drawText(caption, left, top + 56 * k, npLabel);
         npLabel.setLetterSpacing(0f);
-        if (listHeadGrad == null || listHeadK != k) {
+        if (listHeadGrad == null || listHeadK != k || listHeadAccent != listAccent) {
+            int c0 = listAccent != 0 ? argb(1f, Math.min(255, ar + 120), Math.min(255, ag + 90), Math.min(255, ab + 80)) : 0xFFEFFFF8;
+            int c1 = listAccent != 0 ? argb(1f, Math.min(255, ar + 62), Math.min(255, ag + 52), Math.min(255, ab + 45)) : 0xFFB8F8D6;
+            int c2 = listAccent != 0 ? listAccent : 0xFF6FEFC0;
             listHeadGrad = new LinearGradient(left, 0, left + 620 * k, 0,
-                    new int[] {0xFFEFFFF8, 0xFFB8F8D6, 0xFF6FEFC0}, new float[] {0f, 0.55f, 1f}, Shader.TileMode.CLAMP);
+                    new int[] {c0, c1, c2}, new float[] {0f, 0.55f, 1f}, Shader.TileMode.CLAMP);
             listHeadK = k;
+            listHeadAccent = listAccent;
         }
         npPaint.setTypeface(clockFace);
         npPaint.setTextSize(64 * k);

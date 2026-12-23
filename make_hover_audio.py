@@ -1,6 +1,6 @@
-"""Synthesizes the eight original per-app hover loops as seamless 12 s WAV files (16 kHz stereo).
+"""Synthesizes the nine original hover loops as seamless 12 s WAV files (16 kHz stereo).
 
-Every loop has its own character, so the apps are easy to tell apart by ear:
+Every loop has its own character, so the apps (and the space tabs) are easy to tell apart by ear:
   1 Meadow    - felt piano and a bright music box, 80 bpm, F major
   2 Lantern   - warm electric piano and pad, slow 60 bpm, A minor
   3 Harbor    - plucked harp arpeggios and soft piano in a 3/4 waltz, 90 bpm, D major
@@ -9,6 +9,8 @@ Every loop has its own character, so the apps are easy to tell apart by ear:
   6 Cabin     - low, cozy felt piano with a warm pad, 80 bpm, D minor
   7 Clouds    - airy flute over plucked harp, 90 bpm 3/4, B-flat major
   8 Glowstone - bright, upbeat kalimba with marimba bass and shaker, 120 bpm, A major pentatonic
+  9 Cosmos    - weightless deep-space ambient: wide pads, sub drone, sonar pulse, solar wind and star-bells,
+                50 bpm, D Dorian (the Movies and Shows tabs)
 Everything is synthesized from scratch (additive sine partials + noise) — no samples or existing melodies. Notes,
 pads and the circular room reverb wrap around the loop end, so the last sample flows into the first without a cut;
 HoverMusic plays them with AudioTrack looping (gapless).
@@ -536,6 +538,56 @@ def track_glowstone(rng):
     return finish(rng, dry, padb, low, wet=0.34, cut=6500, pad_gain=0.07, sub_gain=0.09, rt_decay=0.5)
 
 
+def space_wind(rng, cutoff=1700.0):
+    """A slow breathing stereo 'solar wind': circular band-limited noise with one soft swell per loop."""
+    t = tvec(N)
+    noise = rng.normal(0.0, 1.0, (N, 2))
+    f = np.fft.rfftfreq(N, 1.0 / SR)
+    h = (1.0 / (1.0 + (f / cutoff) ** 2.2)) * (1.0 - 1.0 / (1.0 + (f / 80.0) ** 2))
+    l = np.fft.irfft(np.fft.rfft(noise[:, 0]) * h, n=N)
+    r = np.fft.irfft(np.fft.rfft(noise[:, 1]) * h, n=N)
+    env = 0.30 + 0.70 * (0.5 - 0.5 * np.cos(TAU * t / DUR))
+    w = np.stack([l * env, r * env], axis=1)
+    return w / (np.max(np.abs(w)) + 1e-9)
+
+
+def sonar(freq=55.0, dur=2.6, vel=0.5):
+    """A deep, soft sonar pulse: a gently falling sine with a faint octave shimmer and a long round tail."""
+    n = int(dur * SR)
+    t = tvec(n)
+    f = freq * (1.0 - 0.035 * np.exp(-t / 0.09))
+    ph = TAU * np.cumsum(f) / SR
+    wave = np.sin(ph) + 0.20 * np.sin(2.004 * ph)
+    env = (1 - np.exp(-t / 0.014)) * np.exp(-t / 0.62) * smooth_env(n, 0.005, 0.7)
+    return wave * env * vel
+
+
+def track_cosmos(rng):
+    """9 Cosmos - weightless deep-space ambient: slow pads, sub drone, sonar pulses, solar wind and glittering
+    star-bells, 50 bpm, D Dorian (4 bars of 3 s)."""
+    dry, padb, low = build(rng)
+    bar = 3.0
+    chords = [  # pad notes, bass root, star-bell arpeggio (8 eighths), high bell (time in bar, note, vel)
+        ([50, 57, 62, 64, 65, 69], 38, [74, 81, 77, 86, 81, 77, 84, 81], [(1.35, 93, .20), (2.45, 88, .16)]),
+        ([47, 55, 59, 62, 67, 74], 43, [71, 79, 74, 83, 79, 74, 81, 79], [(1.20, 91, .18), (2.55, 86, .16)]),
+        ([46, 53, 57, 62, 65, 69], 34, [70, 77, 74, 81, 77, 74, 82, 77], [(1.50, 93, .20), (2.35, 89, .16)]),
+        ([48, 55, 60, 62, 64, 67], 36, [72, 79, 76, 84, 79, 76, 86, 79], [(1.25, 91, .18), (2.50, 88, .18)]),
+    ]
+    for i, (notes, root, arp, highs) in enumerate(chords):
+        t0 = i * bar
+        for m in notes:
+            put_pad(padb, pad(hz(m), 4.8, rng, attack=1.25, release=1.7, detune=0.0045, trem=0.35), t0 - 0.75)
+        put_low(low, sub(hz(root), 5.2, 2.8), t0)
+        put_low(low, sonar(55.0 if i % 2 == 0 else 49.0, 2.6, 0.42), t0)
+        for j, m in enumerate(arp):
+            vel = 0.30 if j in (0, 4) else 0.19
+            put(dry, music_box(m, vel, 3.1, rng), t0 + 0.1875 + j * 0.375)
+        for (ht, m, vel) in highs:
+            put(dry, bell(m, vel, 4.4, rng), t0 + ht)
+    padb += space_wind(rng) * 0.85
+    return finish(rng, dry, padb, low, wet=0.58, cut=4800, pad_gain=0.17, sub_gain=0.13, rt_decay=1.35)
+
+
 TRACKS = [
     ("Meadow", 101, track_meadow),
     ("Lantern", 202, track_lantern),
@@ -545,6 +597,7 @@ TRACKS = [
     ("Cabin", 606, track_cabin),
     ("Clouds", 707, track_clouds),
     ("Glowstone", 808, track_glowstone),
+    ("Cosmos", 909, track_cosmos),
 ]
 
 

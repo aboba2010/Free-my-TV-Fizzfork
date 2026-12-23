@@ -266,6 +266,11 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private BgLayer bgLayerA, bgLayerB;
     private boolean bgTopIsA = true;        // which of the two is drawn on top: the fading-in (and then current) wallpaper
     private final Paint bgLayerPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+    // The Movies / Shows tabs: the space backdrop + theme, the tinge of the Lampa list, and the twinkling stars over
+    // the open top strip above the glass slab.
+    private boolean spaceMode;
+    private StarLayer stars;
+    private long lastStarAt;
     // Holding OK on a card: a small menu (hide it, open the app, cancel) on its own layer, drawn only while it shows.
     private static final float MENU_W = 720, MENU_PAD = 44, MENU_INSET = 16, MENU_ROW = 76, MENU_STEP = 80, MENU_R = 36;
     private final Spring menu = new Spring(0.26f, 0.86f, 0), menuPick = new Spring(0.22f, 0.9f, 0);
@@ -774,6 +779,8 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         sky = new Layer(a, SKY);
         bgLayerA = new BgLayer(a);
         bgLayerB = new BgLayer(a);
+        stars = new StarLayer(a);
+        stars.setVisibility(INVISIBLE);
         heroLayer = new Layer(a, HERO);
         status = new Layer(a, STATUS);
         platter = new Layer(a, PLATTER);
@@ -799,7 +806,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             v.setLayerType(layerType, null);
             v.setVisibility(INVISIBLE);
         }
-        for (View v : new View[] {sky, bgLayerA, bgLayerB, heroLayer, status, platter, tiles, drawerLayer, sheetLayer, menuLayer, toastLayer, recentLayer}) {
+        for (View v : new View[] {sky, bgLayerA, bgLayerB, stars, heroLayer, status, platter, tiles, drawerLayer, sheetLayer, menuLayer, toastLayer, recentLayer}) {
             v.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);   // TalkBack reads the items (Spoken)
             addView(v);
         }
@@ -1035,6 +1042,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         measure(sky, width, height);
         measure(bgLayerA, width, height);
         measure(bgLayerB, width, height);
+        measure(stars, width, Math.round(GlassHome.SLAB_T * kk));   // the open strip above the slab
         bleed = BurnIn.reach(kk);
         measure(heroLayer, width + 2 * bleed, Math.round(832 * kk));
         // The icons at the top left need the whole width; with them off the layer keeps its old size (the corner buttons
@@ -1064,6 +1072,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         sky.layout(0, 0, width, height);
         bgLayerA.layout(0, 0, width, height);
         bgLayerB.layout(0, 0, width, height);
+        stars.layout(0, 0, width, Math.round(GlassHome.SLAB_T * k));
         place(heroLayer, -bleed, 0);
         place(status, statusWide ? 0 : width - status.getMeasuredWidth(), 0);
         place(platter, 0, Math.round(750 * kk));
@@ -1309,6 +1318,13 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             lastNpAt = up;
             npFrame = true;
         }
+        // Twinkling stars over the top strip of the space tabs: about 9 frames a second, and only that strip is damaged.
+        boolean starFx = spaceMode && running && !underHidden;
+        if (stars.getVisibility() != (starFx ? VISIBLE : INVISIBLE)) stars.setVisibility(starFx ? VISIBLE : INVISIBLE);
+        if (starFx && up - lastStarAt >= 110) {
+            lastStarAt = up;
+            stars.invalidate();
+        }
         if (heroMoving || heroDirty || heroFading || npFrame) heroLayer.invalidate();
         if (drawerItemsMoving || drawerDirty || bgFading) drawerLayer.invalidate();
         if (gridMoving || gridDirty) sheetLayer.invalidate();
@@ -1336,20 +1352,20 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         boolean busy = tilesMoving || statusMoving || heroMoving || drawerItemsMoving || gridMoving || drawerMoving
                 || menuMoving || sheetMoving || toastFading || heroFading || bgFading || nightMoving || tintMoving || sheetOpen
                 || sheet.value > 0.001f || recentMoving || drawerOpen || drawer.value > 0.001f || toast != null || !toasts.isEmpty()
-                || tileFx && !underHidden || npFx || appBgFade;
+                || tileFx && !underHidden || npFx || appBgFade || starFx;
         idle = !busy;
         if (busy) Choreographer.getInstance().postFrameCallback(this);
         else Choreographer.getInstance().postFrameCallbackDelayed(this, 1000);
     }
 
-    private final int[] underState = new int[11];
+    private final int[] underState = new int[12];
     private boolean underHidden;
 
     /** Recent Apps covers the screen: the layers below aren't drawn (on slower TVs they cost more than the cards). */
     private void setUnderRecents(boolean covered) {
         if (covered == underHidden) return;
         underHidden = covered;
-        View[] under = {sky, bgLayerA, bgLayerB, heroLayer, status, platter, tiles, drawerLayer, sheetLayer, menuLayer, toastLayer};
+        View[] under = {sky, bgLayerA, bgLayerB, stars, heroLayer, status, platter, tiles, drawerLayer, sheetLayer, menuLayer, toastLayer};
         for (int i = 0; i < under.length; i++) {
             if (covered) {
                 underState[i] = under[i].getVisibility();
@@ -1475,13 +1491,18 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
      */
     private void updateHover(long up) {
         // Silent while any app plays media (music, a video): the hover loops never talk over YouTube Music or a film.
-        boolean on = running && Prefs.sounds() && playing.text == null && !sheetOpen && !drawerOpen && zone == Z_SHELF
-                && !shelf.isEmpty() && shelfIndex >= 0 && shelfIndex < shelf.size();
+        boolean audible = running && Prefs.sounds() && playing.text == null && !sheetOpen && !drawerOpen;
+        boolean on = audible && zone == Z_SHELF && !shelf.isEmpty() && shelfIndex >= 0 && shelfIndex < shelf.size();
+        // On the Movies / Shows tabs the focused shelf app keeps its own tune; everywhere else on those tabs (the tabs
+        // and the poster row) the home plays the tabs' space loop instead.
+        boolean space = audible && !on && clockMode() && tab != 0;
         HomeApps.Item it = on ? shelf.get(shelfIndex) : null;
-        String key = it == null ? "" : it.key;
+        String key = on ? it.key : space ? "@space" : "";
         if (!key.equals(hoverKeyNow)) {
             hoverKeyNow = key;
-            hover.hover(it);
+            if (on) hover.hover(it);
+            else if (space) hover.space();
+            else hover.hover(null);
         }
         boolean was = tileFx;
         tileFx = on && drawer.value < 0.5f && !underHidden;
@@ -1633,16 +1654,26 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
      */
     private void updateAppBackdrop() {
         HomeApps.Item it = null;
-        if (clockMode() && tab == 0 && !shelf.isEmpty()) {
-            it = shelf.get(Math.max(0, Math.min(shelfIndex, shelf.size() - 1)));
+        String spaceKey = "";
+        if (clockMode()) {
+            if (tab == 0 && !shelf.isEmpty()) {
+                it = shelf.get(Math.max(0, Math.min(shelfIndex, shelf.size() - 1)));
+            } else if (tab == 1) {
+                spaceKey = "space_movies";   // the space scene of the Movies tab
+            } else if (tab == 2) {
+                spaceKey = "space_shows";    // the space scene of the Shows tab
+            }
         }
-        GlassHome.Theme th = it == null ? GlassHome.EMERALD : GlassHome.themeFor(it.key, it.pkg);
+        spaceMode = !spaceKey.isEmpty();
+        GlassHome.Theme th = spaceKey.equals("space_movies") ? GlassHome.SPACE
+                : spaceKey.equals("space_shows") ? GlassHome.NEBULA
+                : it == null ? GlassHome.EMERALD : GlassHome.themeFor(it.key, it.pkg);
         if (th != clockTheme) {
             clockTheme = th;
             heroDirty = true;
             if (running) heroLayer.invalidate();
         }
-        String want = it == null ? "" : AppBackdrop.keyFor(it.key, it.pkg);
+        String want = it == null ? spaceKey : AppBackdrop.keyFor(it.key, it.pkg);
         if (want.equals(appBgTarget)) return;
         // Mid-fade, start from whichever end shows more: the bottom layer already shows `from` when the fade is under
         // half way (so the top layer is just reloaded with the new target); otherwise the current top layer (showing
@@ -1665,10 +1696,15 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             top.setVisibility(VISIBLE);
             invalidate();   // the drawing order of the two wallpaper layers swapped
         }
-        // Decode the focused app's neighbours ahead of time on the background thread: no decode hitch on the next move.
-        for (int j = Math.max(0, shelfIndex - 1); j <= Math.min(shelf.size() - 1, shelfIndex + 1); j++) {
-            HomeApps.Item o = shelf.get(j);
-            AppBackdrop.prefetch(getContext(), AppBackdrop.keyFor(o.key, o.pkg));
+        // Decode what the next move will show ahead of time on the background thread: the focused app's neighbours on
+        // the app tabs, or the other space scene while on the Movies / Shows tabs.
+        if (spaceMode) {
+            AppBackdrop.prefetch(getContext(), tab == 1 ? "space_shows" : "space_movies");
+        } else {
+            for (int j = Math.max(0, shelfIndex - 1); j <= Math.min(shelf.size() - 1, shelfIndex + 1); j++) {
+                HomeApps.Item o = shelf.get(j);
+                AppBackdrop.prefetch(getContext(), AppBackdrop.keyFor(o.key, o.pkg));
+            }
         }
         // The frosted panels switch to the new app's pre-blurred backdrop at once (a shader swap, no pixel upload):
         // their dark tint changes immediately, while the sharp wallpaper cross-fades in the layers behind them.
@@ -1724,6 +1760,63 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                 c.drawBitmap(b, null, screen, bgLayerPaint);
             } else {
                 glass.drawBackground(c, w, h);
+            }
+        }
+    }
+
+    private static float frac(float x) {
+        return x - (float) Math.floor(x);
+    }
+
+    /**
+     * Twinkling stars over the open top strip of the space tabs (above the glass slab, under the header). The view is
+     * only as tall as that strip, so its ~9 invalidations a second damage a small band instead of the whole screen; it
+     * draws only while a Movies / Shows tab is open.
+     */
+    private final class StarLayer extends View {
+        private static final int COUNT = 30;
+        private final float[] sx = new float[COUNT], sy = new float[COUNT], sr = new float[COUNT];
+        private final float[] phase = new float[COUNT], speed = new float[COUNT], base = new float[COUNT], amp = new float[COUNT];
+        private final int[] color = new int[COUNT];
+        private final Paint starPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final int[] palette = {0xFFFFFFFF, 0xFFD6E8FF, 0xFFE8DAFF, 0xFFBFEAFF, 0xFFFFF0DC};
+        private final long origin = SystemClock.uptimeMillis();
+
+        StarLayer(Context c) {
+            super(c);
+            setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            for (int i = 0; i < COUNT; i++) {
+                float u = frac((float) Math.sin(i * 12.9898f + 4.1f) * 43758.5453f);
+                float v = frac((float) Math.sin(i * 78.233f + 1.7f) * 24634.6345f);
+                sx[i] = 0.30f + 0.685f * u;          // right of the title and the tabs
+                sy[i] = 0.07f + 0.80f * v;           // inside the strip
+                sr[i] = 1.2f + 1.8f * frac(u * 7.3f + v * 3.1f);
+                phase[i] = 6.2832f * frac(v * 5.7f + u);
+                speed[i] = 1.1f + 2.4f * frac(u * 3.3f + v * 1.9f);
+                base[i] = 0.20f + 0.32f * frac(u + 2.3f * v);
+                amp[i] = 0.26f + 0.34f * frac(2.1f * u + 4.7f * v);
+                color[i] = palette[(i * 3 + 1) % palette.length];
+            }
+        }
+
+        @Override protected void onDraw(Canvas c) {
+            if (!spaceMode || k <= 0) return;
+            float t = (SystemClock.uptimeMillis() - origin) / 1000f;
+            float ww = getWidth(), hh = getHeight();
+            for (int i = 0; i < COUNT; i++) {
+                float a = base[i] + amp[i] * (float) Math.sin(phase[i] + t * speed[i]);
+                if (a <= 0.02f) continue;
+                float x = sx[i] * ww, y = sy[i] * hh, r = sr[i] * k;
+                int col = color[i];
+                starPaint.setColor(Ui.alpha(col, 0.30f * a));
+                c.drawCircle(x, y, r * 3.1f, starPaint);
+                starPaint.setColor(Ui.alpha(col, Math.min(1f, a * 1.15f)));
+                c.drawCircle(x, y, r, starPaint);
+                if (sr[i] > 2.55f) {   // the few bigger ones get a soft cross flare
+                    starPaint.setColor(Ui.alpha(col, 0.36f * a));
+                    c.drawRect(x - r * 4.2f, y - 0.55f * k, x + r * 4.2f, y + 0.55f * k, starPaint);
+                    c.drawRect(x - 0.55f * k, y - r * 4.2f, x + 0.55f * k, y + r * 4.2f, starPaint);
+                }
             }
         }
     }
@@ -6055,15 +6148,19 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                 float half = lTabOn.measureText(names[i]) / 2;
                 float uy = (L_TABBAR_TOP + L_TABBAR_H - 10) * k;
                 fill.setShader(null);
-                fill.setColor(Ui.alpha(0xFF6FF0B8, 1 - focus));
+                // The underline is mint on the app and emerald tabs, and takes the space theme's glow on Movies / Shows.
+                int underline = tab != 0 && clockMode() ? clockTheme.glow : 0xFF6FF0B8;
+                fill.setColor(Ui.alpha(underline, 1 - focus));
                 c.drawRoundRect(r.centerX() - half, uy, r.centerX() + half, uy + 6 * k, 3 * k, 3 * k, fill);
             }
         }
         RectF slab = glass.slabRect(k);
-        // The clock takes the focused app's colours; the emerald look stays for the other tabs, the posters and the
-        // "now playing" face.
+        // The clock takes the focused app's colours; the Movies and Shows tabs use their space themes; the emerald look
+        // stays for the "now playing" face and the plain modes.
         boolean appClock = tab == 0 && playing.text == null;
-        glass.drawSlab(c, k, slab, appClock ? clockTheme : GlassHome.EMERALD);
+        boolean spaceTab = tab != 0 && clockMode();
+        glass.drawSlab(c, k, slab, (appClock || spaceTab) ? clockTheme : GlassHome.EMERALD);
+        glass.setListAccent(spaceTab ? clockTheme.glow : 0);
         if (tab == 0) {
             // While an app plays music, the slab shows the track instead of the clock.
             if (playing.text != null) {

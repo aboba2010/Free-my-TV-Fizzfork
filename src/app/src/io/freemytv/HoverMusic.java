@@ -101,17 +101,27 @@ final class HoverMusic {
         handler = new Handler(thread.getLooper());
     }
 
+    /** The Movies / Shows tabs' loop: weightless deep-space ambient (track 9, Cosmos). */
+    static final int SPACE_TRACK = 9;
+
     /** The app now focused on the shelf, or null for no music. Cheap to call on every frame: repeats are ignored. */
     void hover(HomeApps.Item it) {
-        final String key = it == null ? "" : it.key + "|" + it.pkg;
-        final int track = it == null ? 0 : trackFor(it.key, it.pkg);
+        request(it == null ? "" : it.key + "|" + it.pkg, it == null ? 0 : trackFor(it.key, it.pkg));
+    }
+
+    /** The Movies / Shows tabs: their own space loop instead of a shelf app's tune. */
+    void space() {
+        request("space", SPACE_TRACK);
+    }
+
+    private void request(final String key, final int track) {
         handler.post(() -> {
             if (released || key.equals(wanted)) return;
             wanted = key;
-            if (it == null) {
+            if (track == 0) {
                 target = 0;
             } else {
-                // The app's own loop (not a broken asset: that app stays silent instead of retrying every frame).
+                // The loop is there (a broken asset stays silent instead of retrying every frame).
                 if (track != failed) failed = 0;
                 target = track == failed ? 0 : track;
             }
