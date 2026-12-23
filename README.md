@@ -6,11 +6,12 @@ A personal fork of [Free My TV](https://github.com/simbasjungles/free-my-tv), th
 
 ## What's different in this fork
 
-- **Glass clock look** (default without a TMDB key): a large frosted glass slab over an animated emerald aurora, a giant gradient clock with glossy pearl orbs for the colon (the digits keep clear air around them), and a small red sparkle badge with the date written with the month in letters: `23 декабря 2026`.
-- **Per-app wallpapers and clock colours**: focusing an app on the shelf fades in its own full-screen artwork behind the glass (cross-fading between apps, slightly darkened at the top and bottom so the header and shelf stay readable), and the clock, its glow, the pearls' halo and the slab's tint take that app's colours. Twitch is purple and blue, Google Play is green with colourful play geometry, YouTube Music is a red/pink record, YouTube is all red and crimson (no orange or yellow), and Lampa is black, white and shades of grey with a silver clock. Other apps get a theme derived from their brand colour.
-- **Bottom shelf**: Twitch, Google Play, YouTube Music, YouTube and Lampa (Netflix and Prime Video removed from the default shelf). The focused tile gets a white glow ring, mint equalizer bars and floating notes, plus a brand-coloured ambient aura.
-- **Hover music**: a random calm piano loop (8 original, synthesized tracks in the spirit of a cozy block game) on every app focus change; it never repeats the same track twice in a row and stays silent while any app plays media.
-- **Lampa history on the «Фильмы» / «Сериалы» tabs**: Lampa's recently watched titles, read from the history channel Lampa publishes through Android TV's TvProvider, split into films and series by the card type. Posters come from Lampa's own TMDB image mirror, titles and details below. The row is focusable with the remote: **OK opens that title straight in Lampa** (those tabs keep the emerald aurora look).
+- **Glass clock look** (default without a TMDB key): a large frosted glass slab over an emerald aurora, a giant gradient clock with glossy pearl orbs for the colon (the digits keep clear air around them), and a small red sparkle badge with two lines on its left: the weekday and date with the month in letters, and the city with today's outdoor temperature — e.g. `Среда, 23 декабря 2026` / `Екатеринбург · −6°` (the city comes from the TV's time zone, so for an Ekaterinburg TV it is the weather there).
+- **Per-app full-HD wallpapers and clock colours**: focusing an app on the shelf fades in its own 1920×1080 artwork behind the glass (cross-fading between apps, slightly darkened at the top and bottom so the header and shelf stay readable), and the clock, its glow, the pearls' halo and the slab's tint take that app's colours. Twitch is purple and blue, Google Play is green with colourful play geometry, YouTube Music is a pink/red record, YouTube is all red and crimson (no orange or yellow), and Lampa is black, white and shades of grey with a silver clock. Other apps get a theme derived from their brand colour.
+- **Bottom shelf**: Twitch, Google Play, YouTube Music, YouTube and Lampa (Netflix and Prime Video removed from the default shelf), each drawn as a styled tile with the app's real launcher icon (from `artwork/app_icons`, composed by `make_app_icons.py`): Twitch's speech bubble on purple, the Google Play triangle on a pale mint tile, the YouTube Music disc on pink, a white YouTube play mark on a full red tile, and Lampa's rings on grey. The focused tile gets a white glow ring, mint equalizer bars and floating notes, plus a brand-coloured ambient aura.
+- **Per-app hover music**: every app has its own calm piano loop (8 original, synthesized tracks in the spirit of a cozy block game): Twitch — Sundial, Google Play — Meadow, YouTube Music — Glowstone, YouTube — Harbor, Lampa — Cabin; other apps get a stable one of the remaining loops. The app's tune fades in while it is focused, cross-fades on a switch, and stays silent while any app plays media.
+- **Lampa history on the «Фильмы» / «Сериалы» tabs**: Lampa's recently watched titles, read from the history channel Lampa publishes through Android TV's TvProvider, split into films and series by the card type. Posters come from Lampa's own TMDB image mirror and are kept in a disk cache (`cacheDir/posters`, up to 120 pictures / 24 MB) so they appear at once after a restart and offline; titles and details are shown below. The row is focusable with the remote: **OK opens that title straight in Lampa** (those tabs keep the emerald aurora look).
+- **Screensaver in the same style**: without photos, the idle screen is the glass clock look at rest — the emerald aurora, the frosted slab with the jewel-like emerald clock, pearl orbs and the red date badge (weekday, date, Yekaterinburg temperature), with weather and prices in small frosted capsules below, gently drifting.
 - Russian translations for the new strings, plus the 8 synthesized hover WAVs in `src/app/assets/audio/`.
 
 ![The five app themes and the Movies tab](screenshots/themes.jpg)
@@ -24,13 +25,16 @@ A personal fork of [Free My TV](https://github.com/simbasjungles/free-my-tv), th
 - `src/` — the Free My TV 2.1.0 source tree (upstream files plus this fork's changes; see `src/README.md` and `src/CLAUDE.md`).
 - `build.ps1` — Windows build script without Gradle (`aapt2` → `javac` → `d8` → `zipalign` → `apksigner`, generic config). It expects JDK 17 and Android SDK build-tools 34/platform android-34 in the tools path at the top of the script; adjust that path for your machine.
 - `make_hover_audio.py` — synthesizes the eight original hover loops `src/app/assets/audio/hover_1..8.wav` (numpy only).
-- `make_app_backdrops.py` — draws the five original per-app wallpapers `src/app/assets/backdrops/{twitch,play,ytmusic,youtube,lampa}.jpg` (Pillow + numpy only).
+- `make_app_backdrops.py` — draws the five original 1920×1080 per-app wallpapers `src/app/assets/backdrops/{twitch,play,ytmusic,youtube,lampa}.jpg` (Pillow + numpy only).
+- `make_app_icons.py` — composes the styled icon tiles `src/app/assets/icons/*.png` from the real app icons in `artwork/app_icons/` (Pillow + numpy only).
 - `mockup*.png|jpg` — the approved design mockups.
 
 ## Building on Windows
 
 ```powershell
 python make_hover_audio.py
+python make_app_backdrops.py
+python make_app_icons.py
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -Out .\FreeMyTV.apk
 adb connect <TV-IP>:5555
 adb install -r .\FreeMyTV.apk
@@ -42,6 +46,7 @@ adb install -r .\FreeMyTV.apk
 
 - Lampa history requires Lampa (`top.rootu.lampa`) to be installed and publishing its «История» channel on the TV, and the `READ_TV_LISTINGS` permission granted to Free My TV (the same one Continue Watching uses).
 - On networks where `image.tmdb.org` is blocked (for example in Russia it resolves to `127.0.0.1`), Lampa writes poster addresses on its own plain-http mirror `tmdbimg.bylampa.online`. The network security config generated by `build.ps1` allows cleartext HTTP for that single host only; poster loading there is restricted to its host and TMDB poster paths, without redirects, and only accepts images within size/time limits.
+- The badge's temperature is the current outdoor temperature from Open-Meteo for the TV's city (Yekaterinburg for the `Asia/Yekaterinburg` time zone, coordinates 56.85, 60.6). Weather is refreshed every 30 minutes when the home screen or screensaver is visible.
 
 ## Credits and license
 

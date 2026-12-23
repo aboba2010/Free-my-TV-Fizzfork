@@ -11,7 +11,7 @@ import os
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
-W, H, S = 1280, 720, 2
+W, H, S = 1920, 1080, 2
 SW, SH = W * S, H * S
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "src", "app", "assets", "backdrops")
 
@@ -206,7 +206,7 @@ def dots(img, pts, color, alpha=0.8):
     return Image.alpha_composite(img.convert("RGBA"), layer).convert("RGB")
 
 
-def finish(img, vignette=0.55, tint=None, grain=3.0):
+def finish(img, vignette=0.55, tint=None, grain=1.2):
     arr = np.asarray(img.convert("RGB")).astype(np.float32) / 255.0
     yy, xx = np.mgrid[0:SH, 0:SW].astype(np.float32)
     u = (xx / SW - 0.5) * 2
@@ -403,7 +403,7 @@ def main():
     for key, fn in (("twitch", twitch), ("play", play), ("ytmusic", ytmusic), ("youtube", youtube), ("lampa", lampa)):
         img = fn()
         path = os.path.join(OUT, key + ".jpg")
-        img.save(path, "JPEG", quality=90, optimize=True)
+        img.save(path, "JPEG", quality=95, subsampling=0, optimize=True)
         print("%-8s %4d KB" % (key, os.path.getsize(path) // 1024))
 
 

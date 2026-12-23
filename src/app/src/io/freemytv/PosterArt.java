@@ -12,10 +12,16 @@ import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -32,6 +38,8 @@ import java.util.concurrent.Executors;
  * here, and only that host with a TMDB poster path (Lampa writes it so, and image.tmdb.org is blocked on some
  * networks). No redirects, pictures only, with size and time limits; content:// pictures come from the app's provider.
  * A picture that can't be read leaves the tile's monogram in its place and isn't tried again for a while.
+ * Pictures are also kept on disk (cacheDir/posters, up to 120 files / 24 MB): the films and series tabs show them
+ * again at once after a restart, and offline too.
  */
 final class PosterArt {
     /** The poster on the 1920×1080 slab; the pictures are made at this times the UI's scale (setScale). */
@@ -41,10 +49,13 @@ final class PosterArt {
     private static final int MAX_BYTES = 8 << 20;
     private static final long MAX_PIXELS = 2_000_000;
     private static final long RETRY_MS = 10 * 60_000L, NET_RETRY_MS = 2 * 60_000L;
+    private static final int CACHE_MAX_FILES = 120;
+    private static final long CACHE_MAX_BYTES = 24L << 20;
     private static final java.util.regex.Pattern LAMPA_POSTER =
             java.util.regex.Pattern.compile("/t/p/[a-z0-9_]+/[A-Za-z0-9_-]+\\.(jpg|jpeg|png|webp)");
 
     private final Context app;
+    private final File diskDir;
     private final Runnable onLoaded;
     private final Handler main = new Handler(Looper.getMainLooper());
     private static final ExecutorService IO = Executors.newSingleThreadExecutor();
@@ -64,6 +75,7 @@ final class PosterArt {
 
     PosterArt(Context c, Runnable onLoaded) {
         app = c.getApplicationContext();
+        diskDir = new File(app.getCacheDir(), "posters");
         this.onLoaded = onLoaded;
     }
 
@@ -81,8 +93,24 @@ final class PosterArt {
         (net ? NET : IO).execute(() -> {
             if (closed) return;
             Bitmap b = null;
+            File disk = diskFile(key);
             try {
-                b = load(read(uri));
+                // Disk cache first: the same poster isn't downloaded again on the next start (or offline).
+                byte[] data = readDisk(disk);
+                if (data != null) {
+                    try {
+                        b = load(data);
+                    } catch (IOException e) {
+                        //noinspection ResultOfMethodCallIgnored
+                        disk.delete();
+                        data = null;
+                    }
+                }
+                if (b == null) {
+                    data = read(uri);
+                    writeDisk(disk, data);
+                    b = load(data);
+                }
             } catch (IOException | RuntimeException | OutOfMemoryError e) {
                 AppLog.w("lampa poster: " + e.getMessage());
             }
@@ -95,6 +123,72 @@ final class PosterArt {
             main.post(() -> { if (!closed) onLoaded.run(); });
         });
         return null;
+    }
+
+    /** Where a poster is kept on disk: a hash of its address, so any URL is safe as a file name. */
+    private File diskFile(String key) {
+        String name;
+        try {
+            byte[] d = MessageDigest.getInstance("SHA-256").digest(key.getBytes(StandardCharsets.UTF_8));
+            char[] hex = new char[d.length * 2];
+            final char[] digits = "0123456789abcdef".toCharArray();
+            for (int i = 0; i < d.length; i++) {
+                hex[i * 2] = digits[(d[i] >> 4) & 15];
+                hex[i * 2 + 1] = digits[d[i] & 15];
+            }
+            name = new String(hex) + ".img";
+        } catch (Exception e) {
+            name = Integer.toHexString(key.hashCode()) + ".img";
+        }
+        return new File(diskDir, name);
+    }
+
+    private static byte[] readDisk(File f) {
+        if (!f.isFile() || f.length() <= 0 || f.length() > MAX_BYTES) return null;
+        try (InputStream in = new FileInputStream(f)) {
+            return NetPicture.readAll(in, MAX_BYTES, Long.MAX_VALUE);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    /** Saves a downloaded picture (atomically, via a temp file) and keeps the folder within its limits. */
+    private void writeDisk(File f, byte[] data) {
+        if (data == null || data.length == 0 || data.length > MAX_BYTES) return;
+        //noinspection ResultOfMethodCallIgnored
+        diskDir.mkdirs();
+        File tmp = new File(diskDir, f.getName() + ".tmp");
+        try (FileOutputStream out = new FileOutputStream(tmp)) {
+            out.write(data);
+        } catch (IOException e) {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+            return;
+        }
+        if (!tmp.renameTo(f)) {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+            return;
+        }
+        pruneDisk();
+    }
+
+    /** Oldest files go first once there are more than CACHE_MAX_FILES or more than CACHE_MAX_BYTES. */
+    private void pruneDisk() {
+        File[] files = diskDir.listFiles((dir, name) -> name.endsWith(".img") || name.endsWith(".img.tmp"));
+        if (files == null || files.length == 0) return;
+        long total = 0;
+        for (File x : files) total += x.length();
+        if (files.length <= CACHE_MAX_FILES && total <= CACHE_MAX_BYTES) return;
+        Arrays.sort(files, (a, b) -> Long.compare(a.lastModified(), b.lastModified()));
+        int left = files.length;
+        for (File x : files) {
+            if (left <= CACHE_MAX_FILES && total <= CACHE_MAX_BYTES) break;
+            total -= x.length();
+            left--;
+            //noinspection ResultOfMethodCallIgnored
+            x.delete();
+        }
     }
 
     /** The picture's shader, for drawing it in a rounded rectangle (null while the picture isn't in). */

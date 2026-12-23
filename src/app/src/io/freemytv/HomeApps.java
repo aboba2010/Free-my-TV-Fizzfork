@@ -253,10 +253,17 @@ final class HomeApps {
             } else {
                 it.key = d[0];
                 it.label = d[1];
-                it.logo = shelfLogo(c, d[0], d[2], d[4], extract);
-                if (it.logo == null) it.setTile(appTile(c, d[0], d[2], 0xFF000000 | Integer.parseInt(d[3], 16)));
-                if (it.logo != null) it.logoInk = ink(it.logo);
-                it.logoDark = ownLogoCached(c, d[0] + "-dark");
+                // Twitch, Google Play, YouTube Music, YouTube and Lampa use their real launcher icons on a styled
+                // branded tile (assets/icons/<key>.png, made by make_app_icons.py); the others lift their TV wordmark.
+                Bitmap icon = styledIconTile(c, d[0]);
+                if (icon != null) {
+                    it.setTile(icon);
+                } else {
+                    it.logo = shelfLogo(c, d[0], d[2], d[4], extract);
+                    if (it.logo == null) it.setTile(appTile(c, d[0], d[2], 0xFF000000 | Integer.parseInt(d[3], 16)));
+                    if (it.logo != null) it.logoInk = ink(it.logo);
+                    it.logoDark = ownLogoCached(c, d[0] + "-dark");
+                }
                 it.logoScale = Float.parseFloat(d[5]);
             }
             items.add(it);
@@ -1262,6 +1269,30 @@ final class HomeApps {
     static Intent launchIntent(PackageManager pm, String pkg) {
         Intent intent = pm.getLeanbackLaunchIntentForPackage(pkg);
         return intent != null ? intent : pm.getLaunchIntentForPackage(pkg);
+    }
+
+    // MARK: - Styled app icon tiles (shelf)
+
+    /** Shelf apps whose tiles are real icons on a branded background, from assets/icons/<key>.png. */
+    private static final Set<String> ICON_TILES = new HashSet<>(java.util.Arrays.asList(
+            "twitch", "play", "ytmusic", "youtube", "lampa"));
+    private static final Map<String, Bitmap> ICON_TILES_READY = new HashMap<>();
+
+    /** The styled icon tile of an app (cached in memory), or null when the app uses a lifted wordmark. */
+    private static Bitmap styledIconTile(Context c, String key) {
+        if (!ICON_TILES.contains(key)) return null;
+        synchronized (ICON_TILES_READY) {
+            Bitmap b = ICON_TILES_READY.get(key);
+            if (b != null) return b;
+            try (InputStream in = c.getAssets().open("icons/" + key + ".png")) {
+                b = BitmapFactory.decodeStream(in);
+            } catch (IOException | RuntimeException e) {
+                AppLog.w("icon tile " + key + ": " + e.getMessage());
+                return null;
+            }
+            if (b != null) ICON_TILES_READY.put(key, b);
+            return b;
+        }
     }
 
     // MARK: - Colored logos (shelf)

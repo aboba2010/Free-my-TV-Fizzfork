@@ -104,7 +104,14 @@ final class DreamView extends View implements Choreographer.FrameCallback, HomeD
         }
     }
 
-    private final Scene scene = new Scene(false);
+    private final Scene scene = new Scene(true);
+    private final GlassHome glassHome;
+    private int[] saverGlassPx, saverFrostPx;
+    private String badgeDate = "", badgeSub = "", badgeSubKey = "";
+    private final RectF saverSlab = new RectF(), pillRect = new RectF();
+    private final Paint pillFill = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint pillRim = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint pillShadow = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final HomeData data;
     private final Recs recs;
     private final NowPlaying.Watch playing;
@@ -159,6 +166,8 @@ final class DreamView extends View implements Choreographer.FrameCallback, HomeD
 
     DreamView(Context c) {
         super(c);
+        glassHome = new GlassHome(c);
+        pillRim.setStyle(Paint.Style.STROKE);
         data = HomeData.get(c);
         recs = Recs.get(c);
         playing = new NowPlaying.Watch(c, () -> {
@@ -232,9 +241,21 @@ final class DreamView extends View implements Choreographer.FrameCallback, HomeD
     }
 
     @Override public void onData() {
+        updateBadgeSub();
         dirty = true;
         chromeDirty = true;
         invalidate();
+    }
+
+    /** Yekaterinburg and today's outdoor temperature for the badge's second line (updated when weather arrives). */
+    private void updateBadgeSub() {
+        HomeData.Weather wx = data.weather;
+        String key = Ui.generation + "|" + (wx == null ? "" : String.valueOf(wx.temp));
+        if (key.equals(badgeSubKey)) return;
+        badgeSubKey = key;
+        String city = Ui.tr("Yekaterinburg");
+        String temp = wx == null || Double.isNaN(wx.temp) ? "" : HomeData.degrees(wx.temp);
+        badgeSub = temp.isEmpty() ? city : city + " · " + temp;
     }
 
     @Override public void onRecs() {
@@ -246,6 +267,16 @@ final class DreamView extends View implements Choreographer.FrameCallback, HomeD
         h = height;
         k = w / 1920f;
         scene.setSize(w, h);
+        // The screensaver's glass slab refracts the emerald aurora (the same picture the home clock look uses).
+        if (saverGlassPx == null) {
+            saverGlassPx = new int[Backdrop.GW * Backdrop.GH];
+            glassHome.fillImage(saverGlassPx, Backdrop.GW, Backdrop.GH);
+            saverFrostPx = new int[Backdrop.FW * Backdrop.FH];
+            glassHome.fillImage(saverFrostPx, Backdrop.FW, Backdrop.FH);
+        }
+        scene.setGlassImages(saverGlassPx, null);
+        scene.setFrost(saverFrostPx);
+        scene.setGlassMix(0);
         content.setPosition(0, 0, w, h);
         chrome.setPosition(0, 0, w, h);
         // Without photos (the clock over the aurora).
@@ -469,6 +500,9 @@ final class DreamView extends View implements Choreographer.FrameCallback, HomeD
             minute = now / 60_000;
             clock = Ui.clock(now);
             date = Ui.date(now);
+            String s = new java.text.SimpleDateFormat("EEEE, d MMMM yyyy", Ui.locale()).format(new java.util.Date(now));
+            badgeDate = s.isEmpty() ? s : Character.toUpperCase(s.charAt(0)) + s.substring(1);
+            updateBadgeSub();
             dirty = true;
             chromeDirty = true;
         }
@@ -837,94 +871,112 @@ final class DreamView extends View implements Choreographer.FrameCallback, HomeD
         }
     }
 
-    // MARK: - Without photos: the big clock over the aurora
+    // MARK: - Without photos: the glass clock over the emerald aurora (the home screen's look, at rest)
 
     private void drawFallback(Canvas canvas, long up, float alpha) {
         float t = (up - startedAt) / 1000f;
-        if (up - lastSky >= 100) {
-            lastSky = up;
-            scene.advance(timeOffset + t);
-        }
-        scene.drawBackground(canvas);
-        if (dirty) {
-            Canvas rc = content.beginRecording(w, h);
-            try {
-                drawContent(rc);
-            } finally {
-                content.endRecording();
-            }
-            dirty = false;
-        }
+        glassHome.drawBackground(canvas, w, h);
         double phase = 2 * Math.PI * t / DRIFT_PERIOD_S;
-        float dx = (float) (40 * k * Math.sin(phase)), dy = (float) (26 * k * Math.sin(2 * phase + 0.7));
-        content.setTranslationX(dx);
-        content.setTranslationY(dy);
-        content.setAlpha(alpha);
-        content.draw(canvas);
-        if (playingBottom != null) {
-            float bars = NowPlaying.barsWidth(bottomCap) + bottomCap * 0.6f;
-            drawBars(canvas, w / 2f - (bars + playingBottomWidth) / 2 + dx, h - 92 * k + dy, bottomCap, quotePaint.getColor(), alpha);
-        }
+        float dx = (float) (40 * k * Math.sin(phase)), dy = (float) (16 * k * Math.sin(2 * phase + 0.7));
+        canvas.save();
+        canvas.translate(dx, dy);
+        saverSlab.set(glassHome.slabRect(k));
+        glassHome.drawSlab(canvas, scene, k, saverSlab, GlassHome.EMERALD);
+        glassHome.drawDigits(canvas, k, saverSlab, clock, GlassHome.EMERALD);
+        glassHome.drawBadge(canvas, k, (GlassHome.SLAB_R - 36) * k, (GlassHome.SLAB_B - 30) * k, badgeDate, badgeSub);
+        drawSaverPills(canvas);
+        canvas.restore();
     }
 
-    private void drawContent(Canvas c) {
+    /** Weather and prices (or what an app is playing) in small frosted-glass capsules under the clock slab. */
+    private void drawSaverPills(Canvas c) {
         float cx = w / 2f;
-        float clockCap = Ui.cap(clockPaint);
-        float clockBase = h * 0.5f + clockCap / 2 - 10 * k;
-        c.drawText(date, cx, clockBase - clockCap - 34 * k, datePaint);
-        c.drawText(clock, cx, clockBase, clockPaint);
-
-        // Weather: symbol, temperature, high and low, centered under the clock.
         HomeData.Weather wx = data.weather;
         if (!Double.isNaN(wx.temp) && Prefs.weather()) {
-            float base = clockBase + 76 * k;
-            String symbol = Symbols.weather(wx.code, wx.isDay);
-            String now = HomeData.degrees(wx.temp);
             if (wx != rangeWeather || Ui.generation != rangeGeneration || Prefs.version != rangePrefs) {
                 range = HomeData.highLow(wx, "  ");
                 rangeWeather = wx;
                 rangeGeneration = Ui.generation;
                 rangePrefs = Prefs.version;
             }
+            String symbol = Symbols.weather(wx.code, wx.isDay);
+            String now = HomeData.degrees(wx.temp);
             float sw = Symbols.width(getContext(), symbol, 32 * k);
-            float width = sw + 12 * k + weatherPaint.measureText(now) + 18 * k + weatherDim.measureText(range);
-            float x = cx - width / 2;
-            Symbols.draw(getContext(), c, symbol, x + sw / 2, base - Ui.halfCap(weatherPaint), 32 * k, 0xC7FFFFFF);
+            float nw = weatherPaint.measureText(now);
+            boolean hasRange = range != null && !range.isEmpty();
+            float rw = hasRange ? weatherDim.measureText(range) : 0;
+            float content = sw + 12 * k + nw + (hasRange ? 18 * k + rw : 0);
+            float pad = 42 * k, ph = 84 * k, top = 820 * k, mid = top + ph / 2;
+            saverPill(c, cx - content / 2 - pad, top, cx + content / 2 + pad, top + ph);
+            float x = cx - content / 2;
+            Symbols.draw(getContext(), c, symbol, x + sw / 2, mid, 32 * k, 0xE6FFFFFF);
             x += sw + 12 * k;
-            c.drawText(now, x, base, weatherPaint);
-            x += weatherPaint.measureText(now) + 18 * k;
-            c.drawText(range, x, base, weatherDim);
+            c.drawText(now, x, mid + Ui.cap(weatherPaint) / 2, weatherPaint);
+            x += nw + 18 * k;
+            if (hasRange) c.drawText(range, x, mid + Ui.cap(weatherDim) / 2, weatherDim);
         }
-
-        // Prices near the bottom edge: small white logo + value, all four on one line.
-        float cap = Ui.cap(quotePaint), spacing = 56 * k, gap = 10 * k;
         int[] coins = HomeData.active();
-        String[] values = new String[playingBottom != null ? 0 : HomeData.coinCount()];
-        float total = spacing * (values.length - 1);
+        float cap = Ui.cap(quotePaint);
+        float pad = 42 * k, ph = 84 * k, top = 932 * k, mid = top + ph / 2, base = mid + cap / 2;
         if (playingBottom != null) {
             float bars = NowPlaying.barsWidth(bottomCap) + bottomCap * 0.6f;
-            c.drawText(playingBottom, cx - (bars + playingBottomWidth) / 2 + bars, h - 92 * k, quotePaint);
-        }
-        for (int i = 0; i < values.length; i++) {
-            values[i] = HomeData.price(data.prices[coins[i]]);
-            total += Glyphs.width(getContext(), HomeData.COINS[coins[i]], cap) + gap + quotePaint.measureText(values[i]);
-        }
-        float x = cx - total / 2, base = h - 92 * k;
-        for (int i = 0; i < values.length; i++) {
-            float gw = Glyphs.width(getContext(), HomeData.COINS[coins[i]], cap);
-            Glyphs.coin(getContext(), c, HomeData.COINS[coins[i]], x + gw / 2, base - cap / 2, cap, 0x80FFFFFF);
-            x += gw + gap;
-            c.drawText(values[i], x, base, quotePaint);
-            x += quotePaint.measureText(values[i]) + spacing;
-        }
-        String stale = HomeData.staleness(data.pricesAt, 5 * 60_000L);
-        if (!stale.isEmpty() && values.length > 0) {
-            if (!stale.equals(staleFor) || Ui.generation != staleGeneration) {
-                staleLine = Ui.trf("prices from {ago}", "ago", stale);
-                staleFor = stale;
-                staleGeneration = Ui.generation;
+            float total = bars + playingBottomWidth;
+            saverPill(c, cx - total / 2 - pad, top, cx + total / 2 + pad, top + ph);
+            float x = cx - total / 2;
+            drawBars(c, x, base, bottomCap, quotePaint.getColor(), 1f);
+            c.drawText(playingBottom, x + bars, base, quotePaint);
+        } else {
+            int n = HomeData.coinCount();
+            if (n > 0) {
+                float spacing = 56 * k, gap = 10 * k;
+                String[] values = new String[n];
+                float total = spacing * (n - 1);
+                for (int i = 0; i < n; i++) {
+                    values[i] = HomeData.price(data.prices[coins[i]]);
+                    total += Glyphs.width(getContext(), HomeData.COINS[coins[i]], cap) + gap + quotePaint.measureText(values[i]);
+                }
+                saverPill(c, cx - total / 2 - pad, top, cx + total / 2 + pad, top + ph);
+                float x = cx - total / 2;
+                for (int i = 0; i < n; i++) {
+                    float gw = Glyphs.width(getContext(), HomeData.COINS[coins[i]], cap);
+                    Glyphs.coin(getContext(), c, HomeData.COINS[coins[i]], x + gw / 2, base - cap / 2, cap, 0xCCFFFFFF);
+                    x += gw + gap;
+                    c.drawText(values[i], x, base, quotePaint);
+                    x += quotePaint.measureText(values[i]) + spacing;
+                }
+                String stale = HomeData.staleness(data.pricesAt, 5 * 60_000L);
+                if (!stale.isEmpty()) {
+                    if (!stale.equals(staleFor) || Ui.generation != staleGeneration) {
+                        staleLine = Ui.trf("prices from {ago}", "ago", stale);
+                        staleFor = stale;
+                        staleGeneration = Ui.generation;
+                    }
+                    c.drawText(staleLine, cx, top + ph + 28 * k, stalePaint);
+                }
             }
-            c.drawText(staleLine, cx, base + 38 * k, stalePaint);
         }
+    }
+
+    /** A small frosted-glass capsule behind the weather and the prices (same emerald glass as the clock slab). */
+    private void saverPill(Canvas c, float left, float top, float right, float bottom) {
+        float rad = (bottom - top) / 2f;
+        pillShadow.setShader(null);
+        pillShadow.setColor(0x4D000406);
+        pillRect.set(left - 2 * k, top + 8 * k, right + 2 * k, bottom + 10 * k);
+        c.drawRoundRect(pillRect, rad, rad, pillShadow);
+        pillRect.set(left, top, right, bottom);
+        pillFill.setShader(null);
+        pillFill.setColor(0xD4072322);
+        c.drawRoundRect(pillRect, rad, rad, pillFill);
+        pillFill.setColor(0x12FFFFFF);
+        c.drawRoundRect(pillRect, rad, rad, pillFill);
+        pillRim.setShader(null);
+        pillRim.setStyle(Paint.Style.STROKE);
+        pillRim.setStrokeWidth(Math.max(1f, 1.6f * k));
+        pillRim.setColor(0x66D8F5EC);
+        c.drawRoundRect(pillRect, rad, rad, pillRim);
+        pillRim.setColor(0x30FFFFFF);
+        float inset = rad * 0.9f;
+        c.drawLine(left + inset, top + 1.4f * k, right - inset, top + 1.4f * k, pillRim);
     }
 }

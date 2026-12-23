@@ -14,15 +14,15 @@ import java.io.IOException;
 import java.io.InputStream;
 
 /**
- * Quiet hover music for the home shelf: eight calm piano loops in the spirit of a cozy block game
+ * Quiet hover music for the home shelf: every app has its own calm piano loop in the spirit of a cozy block game
  * (assets/audio/hover_1..8.wav, synthesized by make_hover_audio.py: original, copyright-free felt piano, pads and a
- * soft room). Every time the focused app changes, one of the eight is picked at random (never the one just played);
- * it fades in while that app stays focused and fades out when the focus goes elsewhere, so switching apps
- * cross-fades into a new tune. Everything runs on a background thread (MediaPlayer calls can take a few milliseconds
- * and must never stutter a focus animation); fade steps are 45 ms.
+ * soft room). Twitch, Google Play, YouTube Music, YouTube and Lampa each get a different one; other apps keep a
+ * stable loop from their key. The app's tune fades in while that app is focused and out when the focus goes
+ * elsewhere, so switching apps cross-fades from one app's music into the next app's. Everything runs on a background
+ * thread (MediaPlayer calls can take a few milliseconds and must never stutter a focus animation); fade steps are
+ * 45 ms.
  */
 final class HoverMusic {
-    private static final int TRACKS = 8;
     private static final float VOLUME = 0.20f;        // quiet: a soft bed under the room, never louder than the clicks
     private static final long FADE_MS = 45;
     private static final float FADE_IN = 1f / 16f;    // ~0.72 s
@@ -31,12 +31,10 @@ final class HoverMusic {
     private final Context ctx;
     private final HandlerThread thread = new HandlerThread("hover-music", Process.THREAD_PRIORITY_BACKGROUND);
     private final Handler handler;
-    private final java.util.Random random = new java.util.Random();
     private MediaPlayer player;
     private int playing;          // track now loaded (0 = none)
     private int target;           // track asked for (0 = silence)
-    private int failed;           // track that couldn't be played: skipped by the random pick
-    private int lastPick;         // last track picked: never played twice in a row
+    private int failed;           // track that couldn't be played: that app stays quiet rather than retrying every frame
     private float level;          // 0..1 fade
     private String wanted = "";   // app the home screen last asked for (kept on this thread only)
     private boolean released;
@@ -51,24 +49,38 @@ final class HoverMusic {
     /** The app now focused on the shelf, or null for no music. Cheap to call on every frame: repeats are ignored. */
     void hover(HomeApps.Item it) {
         final String key = it == null ? "" : it.key + "|" + it.pkg;
+        final int track = it == null ? 0 : trackFor(it.key, it.pkg);
         handler.post(() -> {
             if (released || key.equals(wanted)) return;
             wanted = key;
             if (it == null) {
                 target = 0;
             } else {
-                // A new app under the focus: a fresh random loop (not the previous one, not a broken asset).
-                int pick = 0;
-                for (int tries = 0; tries < 12; tries++) {
-                    pick = 1 + random.nextInt(TRACKS);
-                    if (pick != lastPick && pick != failed) break;
-                }
-                lastPick = pick;
-                target = pick;
+                // The app's own loop (not a broken asset: that app stays silent instead of retrying every frame).
+                if (track != failed) failed = 0;
+                target = track == failed ? 0 : track;
             }
             handler.removeCallbacks(fade);
             fadeStep();
         });
+    }
+
+    /**
+     * Each app's own loop: Twitch = Sundial (4), Google Play = Meadow (1), YouTube Music = Glowstone (8),
+     * YouTube = Harbor (3), Lampa = Cabin (6); any other app gets a stable one of the remaining three.
+     */
+    static int trackFor(String key, String pkg) {
+        String k = ((key == null ? "" : key) + " " + (pkg == null ? "" : pkg)).toLowerCase(java.util.Locale.ROOT);
+        if (k.contains("twitch")) return 4;
+        if (k.contains("vending") || k.contains("play")) return 1;
+        if (k.contains("music")) return 8;
+        if (k.contains("youtube") || k.contains("smarttube")) return 3;
+        if (k.contains("lampa")) return 6;
+        int[] others = {5, 2, 7};
+        int h = 0;
+        String src = key == null || key.isEmpty() ? pkg : key;
+        if (src != null) for (int i = 0; i < src.length(); i++) h = (h * 31 + src.charAt(i)) & 0x7FFFFFFF;
+        return others[h % others.length];
     }
 
     /** Silence (home screen paused, screen reader or sounds off): fades out and releases the player. */

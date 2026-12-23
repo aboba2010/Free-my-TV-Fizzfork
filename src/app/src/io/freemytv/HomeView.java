@@ -246,7 +246,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private final Spring[] lampaFocus = new Spring[LampaHistory.MAX];
     private final RectF lampaHitRect = new RectF();
     private int badgeDateKey = -1, badgeDateGen = -1;
-    private String badgeDateLabel = "";
+    private String badgeDateLabel = "", badgeSubLabel = "", badgeSubKey = "";
     // Per-app wallpapers in the clock look: the focused shelf app's picture fades in behind the screen, its glass
     // refracts it, and the clock takes its colours (GlassHome.Theme).
     private GlassHome.Theme clockTheme = GlassHome.EMERALD;
@@ -5973,10 +5973,10 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                 glass.drawSlabMessage(c, k, slab, names[tab], line1, line2);
             }
         }
-        glass.drawBadge(c, k, (GlassHome.SLAB_R - 36) * k, (GlassHome.SLAB_B - 30) * k, dateBadge());
+        glass.drawBadge(c, k, (GlassHome.SLAB_R - 36) * k, (GlassHome.SLAB_B - 30) * k, dateBadge(), dateBadgeSub());
     }
 
-    /** Today's date for the clock slab's red badge: day, month in letters and year ("23 декабря 2026"), in the UI's language. */
+    /** Weekday and date for the clock slab's badge: "Среда, 23 декабря 2026", in the UI's language. */
     private String dateBadge() {
         java.util.Calendar cal = java.util.Calendar.getInstance();
         int y = cal.get(java.util.Calendar.YEAR), m = cal.get(java.util.Calendar.MONTH), d = cal.get(java.util.Calendar.DAY_OF_MONTH);
@@ -5984,9 +5984,24 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         if (key != badgeDateKey || badgeDateGen != Ui.generation) {
             badgeDateKey = key;
             badgeDateGen = Ui.generation;
-            badgeDateLabel = new java.text.SimpleDateFormat("d MMMM yyyy", Ui.locale()).format(cal.getTime());
+            String s = new java.text.SimpleDateFormat("EEEE, d MMMM yyyy", Ui.locale()).format(cal.getTime());
+            if (!s.isEmpty()) s = Character.toUpperCase(s.charAt(0)) + s.substring(1);
+            badgeDateLabel = s;
         }
         return badgeDateLabel;
+    }
+
+    /** Yekaterinburg and today's outdoor temperature for the second badge line: "Екатеринбург · −12°". */
+    private String dateBadgeSub() {
+        HomeData.Weather wx = data.weather;
+        String city = Ui.tr("Yekaterinburg");
+        String key = Ui.generation + "|" + city + "|" + (wx == null ? "" : String.valueOf(wx.temp));
+        if (!key.equals(badgeSubKey)) {
+            badgeSubKey = key;
+            String temp = wx == null || Double.isNaN(wx.temp) ? "" : HomeData.degrees(wx.temp);
+            badgeSubLabel = temp.isEmpty() ? city : city + " · " + temp;
+        }
+        return badgeSubLabel;
     }
 
     private void drawClock(Canvas c) {

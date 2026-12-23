@@ -563,7 +563,12 @@ final class GlassHome {
 
     // ------------------------------------------------------------------ red badge with a sparkle + short date
 
-    void drawBadge(Canvas c, float k, float right, float bottom, String label) {
+    /**
+     * The red sparkle badge and, to its left, two right-aligned lines: the weekday and date ("Среда, 23 декабря
+     * 2026") above, and the city with today's outdoor temperature ("Екатеринбург · −12°") below. Lines that would run
+     * into the posters shrink a little. An empty second line falls back to one larger date line.
+     */
+    void drawBadge(Canvas c, float k, float right, float bottom, String topLine, String subLine) {
         float size = 34 * k;
         float x0 = right - size, y0 = bottom - size;
         badgePaint.setShader(new LinearGradient(0, y0, 0, bottom, 0xFFFF4636, 0xFFE3221C, Shader.TileMode.CLAMP));
@@ -582,13 +587,28 @@ final class GlassHome {
         fillPaint.setShader(null);
         fillPaint.setColor(0xFAFFFFFF);
         c.drawPath(star, fillPaint);
-        // label ("23 декабря 2026") to the left of the badge, right-aligned against it; a long month name shrinks a little
-        badgeText.setTextSize(30 * k);
-        badgeText.setColor(0xF2F5FAF9);
+        String top = topLine == null ? "" : topLine;
+        String sub = subLine == null ? "" : subLine;
+        float maxW = 268 * k, x = x0 - 14 * k;
+        badgeText.setTypeface(listBold);
         badgeText.setTextAlign(Paint.Align.RIGHT);
-        float maxW = 268 * k, tw = badgeText.measureText(label);
-        if (tw > maxW) badgeText.setTextSize(Math.max(20 * k, 30 * k * maxW / tw));
-        c.drawText(label, x0 - 14 * k, bottom - 5 * k, badgeText);
+        badgeText.setColor(0xF2F5FAF9);
+        if (sub.isEmpty()) {
+            badgeText.setTextSize(30 * k);
+            float tw = badgeText.measureText(top);
+            if (tw > maxW) badgeText.setTextSize(Math.max(20 * k, 30 * k * maxW / tw));
+            c.drawText(top, x, bottom - 5 * k, badgeText);
+            return;
+        }
+        badgeText.setTextSize(27 * k);
+        float tw = badgeText.measureText(top);
+        if (tw > maxW) badgeText.setTextSize(Math.max(18 * k, 27 * k * maxW / tw));
+        c.drawText(top, x, bottom - 38 * k, badgeText);
+        badgeText.setTextSize(23 * k);
+        tw = badgeText.measureText(sub);
+        if (tw > maxW) badgeText.setTextSize(Math.max(16 * k, 23 * k * maxW / tw));
+        badgeText.setColor(0xE6D8F5EC);
+        c.drawText(sub, x, bottom - 5 * k, badgeText);
     }
 
     // ------------------------------------------------------------------ focused app tile: ambient aura, glow ring, equalizer + notes
