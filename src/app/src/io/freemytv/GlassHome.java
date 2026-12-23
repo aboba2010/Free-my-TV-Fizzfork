@@ -19,7 +19,9 @@ import android.os.Build;
 import android.text.TextUtils;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 
 /**
@@ -224,6 +226,75 @@ final class GlassHome {
         }
     }
 
+    // ------------------------------------------------------------------ per-app clock themes
+
+    /**
+     * The clock's colours for one app: six stops of the digits' gradient (darker on the left to pale gloss on the
+     * right), the accent of the glows around the digits and pearls, the dark brand tint of the slab's glass and the
+     * two ends of its deepening shade.
+     */
+    static final class Theme {
+        final String id;
+        final int[] digits;
+        final int glow, slabTint, shadeTop, shadeBottom;
+
+        Theme(String id, int[] digits, int glow, int slabTint, int shadeTop, int shadeBottom) {
+            this.id = id;
+            this.digits = digits;
+            this.glow = glow;
+            this.slabTint = slabTint;
+            this.shadeTop = shadeTop;
+            this.shadeBottom = shadeBottom;
+        }
+    }
+
+    /** The emerald look: the default background and the tabs that aren't an app's (Lampa history, now playing). */
+    static final Theme EMERALD = new Theme("emerald",
+            new int[] {0xFF148B79, 0xFF1E9E82, 0xFF3ABA8C, 0xFF5AD696, 0xFF7CECA2, 0xFFA4F8B2},
+            0xFF6EF5A5, 0xFF04181A, 0x70031013, 0x26031013);
+
+    private static final Map<String, Theme> THEMES = new HashMap<>();
+    static {
+        THEMES.put("twitch", new Theme("twitch",
+                new int[] {0xFF3B1DA8, 0xFF5730D6, 0xFF7A45F5, 0xFF9C6BFF, 0xFFBE9BFF, 0xFFE4D6FF},
+                0xFFA970FF, 0xFF0D0724, 0x7010061F, 0x2610061F));
+        THEMES.put("play", new Theme("play",
+                new int[] {0xFF0A8F5E, 0xFF10A968, 0xFF1CC477, 0xFF3DDC84, 0xFF7BF0A8, 0xFFC8FFDB},
+                0xFF3DDC84, 0xFF031910, 0x70020E09, 0x26020E09));
+        THEMES.put("ytmusic", new Theme("ytmusic",
+                new int[] {0xFFB3112F, 0xFFD3193C, 0xFFEC2748, 0xFFFF4763, 0xFFFF7A8C, 0xFFFFBBC4},
+                0xFFFF4D68, 0xFF17060B, 0x700C0206, 0x260C0206));
+        THEMES.put("youtube", new Theme("youtube",
+                new int[] {0xFFAD0E12, 0xFFD0141A, 0xFFE81C22, 0xFFFF2E30, 0xFFFF5650, 0xFFFFA8A0},
+                0xFFFF4A3D, 0xFF170505, 0x700C0202, 0x260C0202));
+        // Lampa: black, white and shades of grey (a silver pearl clock on a charcoal slab).
+        THEMES.put("lampa", new Theme("lampa",
+                new int[] {0xFF3D3D42, 0xFF5E5E66, 0xFF888890, 0xFFB8B8C0, 0xFFE0E0E6, 0xFFFAFAFC},
+                0xFFE8E8EE, 0xFF0B0B0D, 0x70060607, 0x26060607));
+    }
+
+    /** The clock theme of a shelf app: its own palette, or one made from any other app's brand colour. */
+    static Theme themeFor(String key, String pkg) {
+        String id = AppBackdrop.keyFor(key, pkg);
+        Theme t = THEMES.get(id);
+        return t != null ? t : genericTheme(brandColor(key, pkg));
+    }
+
+    private static Theme genericTheme(int brand) {
+        float[] hsv = new float[3];
+        Color.colorToHSV(0xFF000000 | brand, hsv);
+        float h = hsv[0], s = Math.max(0.5f, hsv[1]), v = Math.max(0.55f, hsv[2]);
+        int[] stops = new int[6];
+        for (int i = 0; i < 6; i++) {
+            float t = i / 5f;
+            stops[i] = Color.HSVToColor(new float[] {h, s * (1 - 0.62f * t * t), Math.min(1f, v * (0.62f + 0.55f * t))});
+        }
+        int glow = Color.HSVToColor(new float[] {h, Math.min(1f, s * 0.9f), Math.min(1f, v + 0.1f)});
+        int tint = Color.HSVToColor(new float[] {h, Math.min(1f, s * 0.7f), 0.085f});
+        return new Theme("generic-" + brand, stops, 0xFF000000 | glow, 0xFF000000 | tint,
+                0x70000000 | (tint & 0xFFFFFF), 0x26000000 | (tint & 0xFFFFFF));
+    }
+
     // ------------------------------------------------------------------ glass slab
 
     RectF slabRect(float k) {
@@ -233,7 +304,7 @@ final class GlassHome {
 
     private final RectF haloRect = new RectF();
 
-    void drawSlab(Canvas c, Scene scene, float k, RectF slab) {
+    void drawSlab(Canvas c, Scene scene, float k, RectF slab, Theme theme) {
         float rad = SLAB_RAD * k;
         // Soft dark halo: a few widening translucent strokes instead of a blurred shadow (cheap on the TV GPU).
         halo.setColor(0x3A000406);
@@ -244,10 +315,10 @@ final class GlassHome {
             haloRect.inset(-out + 4 * k, -out + 4 * k);
             c.drawRoundRect(haloRect, rad + out, rad + out, halo);
         }
-        // Liquid glass, reading the emerald background image set on the scene.
-        scene.liquid(c, slab, rad, 0xFF04181A, 0.50f, 0.05f, 46 * k, 38 * k, 0.62f, 1f);
-        // Deepen it a little so the green digits pop, like the dark field of the photo.
-        fillPaint.setShader(new LinearGradient(0, slab.top, 0, slab.bottom, 0x70031013, 0x26031013, Shader.TileMode.CLAMP));
+        // Liquid glass, reading the background image set on the scene; tinted to the focused app's dark brand hue.
+        scene.liquid(c, slab, rad, theme.slabTint, 0.50f, 0.05f, 46 * k, 38 * k, 0.62f, 1f);
+        // Deepen it a little so the digits pop, like the dark field of the photo.
+        fillPaint.setShader(new LinearGradient(0, slab.top, 0, slab.bottom, theme.shadeTop, theme.shadeBottom, Shader.TileMode.CLAMP));
         c.drawRoundRect(slab, rad, rad, fillPaint);
         // Glassy top sheen.
         fillPaint.setShader(new LinearGradient(0, slab.top, 0, slab.top + 150 * k, 0x42FFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
@@ -275,8 +346,8 @@ final class GlassHome {
 
     // ------------------------------------------------------------------ clock digits
 
-    private Bitmap digits(float k, String text) {
-        String key = text + "|" + Math.round(k * 1000);
+    private Bitmap digits(float k, String text, Theme theme) {
+        String key = text + "|" + Math.round(k * 1000) + "|" + theme.id;
         if (digitsCache != null && key.equals(digitsKey) && digitsK == k) return digitsCache;
         float H = CLOCK_H * k;
         float top = CLOCK_TOP * k;
@@ -288,15 +359,17 @@ final class GlassHome {
         Canvas sc = new Canvas(digitsCache);
         sc.translate(-x0, -y0);
         sc.save();
-        drawDigits(sc, k, SLAB_L * k + (SLAB_R - SLAB_L) * k / 2f, top, H, text);
+        drawDigits(sc, k, SLAB_L * k + (SLAB_R - SLAB_L) * k / 2f, top, H, text, theme);
         sc.restore();
         digitsKey = key;
         digitsK = k;
         return digitsCache;
     }
 
-    /** Draws the digits with glow, green gradient, gloss and the pearl orbs; `cx` is the centre, `top` the ink top. */
-    private void drawDigits(Canvas c, float k, float cx, float top, float H, String text) {
+    /** Draws the digits with glow, the theme's gradient, gloss and the pearl orbs; `cx` is the centre, `top` the ink top. */
+    private void drawDigits(Canvas c, float k, float cx, float top, float H, String text, Theme theme) {
+        int gr = (theme.glow >> 16) & 255, gg = (theme.glow >> 8) & 255, gb = theme.glow & 255;
+        glyphGlow.setColor(argb(0.52f, gr, gg, gb));   // the soft halo around the digits takes the app's accent too
         float size = H * 300f / 191f;
         clockPaint.setTextSize(size);
         clockPaint.setTypeface(clockFace);
@@ -373,7 +446,7 @@ final class GlassHome {
                 float ocx = x + colonSlot / 2f;
                 for (int j = 0; j < 2; j++) {
                     float cy = top + H * (0.5f + (j == 0 ? -0.215f : 0.215f));
-                    orbGlow.setShader(new RadialGradient(ocx, cy, orbD * 0.95f, argb(0.42f, 110, 245, 165), argb(0f, 110, 245, 165), Shader.TileMode.CLAMP));
+                    orbGlow.setShader(new RadialGradient(ocx, cy, orbD * 0.95f, argb(0.42f, gr, gg, gb), argb(0f, gr, gg, gb), Shader.TileMode.CLAMP));
                     c.drawCircle(ocx, cy, orbD * 0.95f, orbGlow);
                 }
             } else {
@@ -386,8 +459,8 @@ final class GlassHome {
         }
         orbGlow.setShader(null);
 
-        // 2) green gradient fill
-        int[] gcol = {0xFF148B79, 0xFF1E9E82, 0xFF3ABA8C, 0xFF5AD696, 0xFF7CECA2, 0xFFA4F8B2};
+        // 2) gradient fill in the focused app's palette
+        int[] gcol = theme.digits;
         float[] gpos = {0f, 0.26f, 0.50f, 0.72f, 0.86f, 1f};
         clockPaint.setShader(new LinearGradient(startX, 0, Math.max(startX + 1, gradEnd), 0, gcol, gpos, Shader.TileMode.CLAMP));
         x = startX;
@@ -425,7 +498,7 @@ final class GlassHome {
             float sx = startX + total - suffixW + 0.02f * H;
             Paint sp = clockPaint;
             sp.setTextSize(suffixSize);
-            sp.setShader(new LinearGradient(sx, 0, sx + suffixW, 0, 0xFFA4F8B2, 0xFF7CECA2, Shader.TileMode.CLAMP));
+            sp.setShader(new LinearGradient(sx, 0, sx + suffixW, 0, theme.digits[5], theme.digits[4], Shader.TileMode.CLAMP));
             c.drawText(suffix, sx, top + H, sp);
             sp.setShader(null);
             sp.setTextSize(size);
@@ -438,23 +511,24 @@ final class GlassHome {
             if (kd[0] == 1) {
                 float ocx = x + colonSlot / 2f;
                 float r = orbD / 2f;
-                drawOrb(c, ocx, top + H * (0.5f - 0.215f), r);
-                drawOrb(c, ocx, top + H * (0.5f + 0.215f), r);
+                drawOrb(c, ocx, top + H * (0.5f - 0.215f), r, theme.glow);
+                drawOrb(c, ocx, top + H * (0.5f + 0.215f), r, theme.glow);
             }
             if (kd[0] == 0 && i + 1 < kinds.size() && kinds.get(i + 1)[0] == 0) x += widths.get(i) + smallGap;
             else x += widths.get(i);
         }
     }
 
-    private void drawOrb(Canvas c, float cx, float cy, float r) {
+    private void drawOrb(Canvas c, float cx, float cy, float r, int accent) {
+        int ar = (accent >> 16) & 255, ag = (accent >> 8) & 255, ab = accent & 255;
         // soft dark shadow below-right
         orbGlow.setShader(null);
         orbGlow.setColor(0xA6010A0B);
         orbGlow.setMaskFilter(new BlurMaskFilter(Math.max(1f, r * 0.22f), BlurMaskFilter.Blur.NORMAL));
         c.drawCircle(cx + r * 0.06f, cy + r * 0.14f, r * 1.0f, orbGlow);
         orbGlow.setMaskFilter(null);
-        // mint under-glow
-        orbGlow.setShader(new RadialGradient(cx, cy, r * 1.9f, new int[] {0x6678F5AF, 0x2278F5AF, 0x0078F5AF}, new float[] {0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
+        // accent under-glow
+        orbGlow.setShader(new RadialGradient(cx, cy, r * 1.9f, new int[] {argb(0.40f, ar, ag, ab), argb(0.13f, ar, ag, ab), argb(0f, ar, ag, ab)}, new float[] {0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
         c.drawCircle(cx, cy, r * 1.9f, orbGlow);
         orbGlow.setShader(null);
         // sphere
@@ -467,9 +541,9 @@ final class GlassHome {
                 new float[] {0f, 0.12f, 0.30f, 0.58f, 0.84f, 1f}, Shader.TileMode.CLAMP));
         c.drawCircle(cx, cy, r + 0.5f, orbBase);
         orbBase.setShader(null);
-        // green bounce from the digits at the lower right
+        // coloured bounce from the digits at the lower right
         orbBounce.setShader(new RadialGradient(cx + r * 0.36f, cy + r * 0.44f, r * 0.85f,
-                new int[] {0x8078F0A0, 0x3878F0A0, 0x0078F0A0}, new float[] {0f, 0.5f, 1f}, Shader.TileMode.CLAMP));
+                new int[] {argb(0.50f, ar, ag, ab), argb(0.22f, ar, ag, ab), argb(0f, ar, ag, ab)}, new float[] {0f, 0.5f, 1f}, Shader.TileMode.CLAMP));
         c.drawCircle(cx, cy, r + 0.5f, orbBounce);
         orbBounce.setShader(null);
         // darker toward the bottom edge
@@ -482,8 +556,8 @@ final class GlassHome {
         c.drawCircle(cx - r * 0.30f, cy - r * 0.36f, r * 0.15f, orbSpec);
     }
 
-    void drawDigits(Canvas c, float k, RectF slab, String text) {
-        Bitmap b = digits(k, text);
+    void drawDigits(Canvas c, float k, RectF slab, String text, Theme theme) {
+        Bitmap b = digits(k, text, theme);
         c.drawBitmap(b, Math.round(SLAB_L * k), Math.round((CLOCK_TOP - 26) * k), bgPaint);
     }
 
@@ -535,10 +609,10 @@ final class GlassHome {
     static int brandColor(String key, String pkg) {
         String s = ((key == null ? "" : key) + " " + (pkg == null ? "" : pkg)).toLowerCase(java.util.Locale.ROOT);
         if (s.contains("netflix")) return 0xFFFF4757;
-        if (s.contains("music")) return 0xFFFF5A5F;         // YouTube Music (before YouTube, which matches it too)
-        if (s.contains("youtube") || s.contains("smarttube")) return 0xFF5FE9D0;
+        if (s.contains("music")) return 0xFFFF4D5E;         // YouTube Music (before YouTube, which matches it too)
+        if (s.contains("youtube") || s.contains("smarttube")) return 0xFFFF3B30;
         if (s.contains("vending")) return 0xFF3DDC84;       // Google Play
-        if (s.contains("lampa")) return 0xFFFFB74D;
+        if (s.contains("lampa")) return 0xFFE2E2EA;     // Lampa's theme is black, white and greys
         if (s.contains("globo")) return 0xFFFF7A45;
         if (s.contains("prime") || s.contains("amazon")) return 0xFF49A8FF;
         if (s.contains("disney")) return 0xFF4C86FF;

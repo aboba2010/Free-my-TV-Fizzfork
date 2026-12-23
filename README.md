@@ -2,15 +2,20 @@
 
 A personal fork of [Free My TV](https://github.com/simbasjungles/free-my-tv), the Android TV / Google TV home screen. This fork turns the home screen into a glassy, iPhone-like look ("Russian" UI on the TV in the screenshots) and integrates the Lampa app.
 
-![Home screen](screenshots/home.jpg)
+![Twitch focused: its own wallpaper and purple clock](screenshots/home.jpg)
 
 ## What's different in this fork
 
-- **Glass clock look** (default without a TMDB key): deep emerald aurora background, a large frosted glass slab, a giant emerald-gradient clock with glossy pearl orbs for the colon (the digits keep clear air around them), and a small red sparkle badge with the date written with the month in letters: `23 декабря 2026`.
+- **Glass clock look** (default without a TMDB key): a large frosted glass slab over an animated emerald aurora, a giant gradient clock with glossy pearl orbs for the colon (the digits keep clear air around them), and a small red sparkle badge with the date written with the month in letters: `23 декабря 2026`.
+- **Per-app wallpapers and clock colours**: focusing an app on the shelf fades in its own full-screen artwork behind the glass (cross-fading between apps, slightly darkened at the top and bottom so the header and shelf stay readable), and the clock, its glow, the pearls' halo and the slab's tint take that app's colours. Twitch is purple and blue, Google Play is green with colourful play geometry, YouTube Music is a red/pink record, YouTube is all red and crimson (no orange or yellow), and Lampa is black, white and shades of grey with a silver clock. Other apps get a theme derived from their brand colour.
 - **Bottom shelf**: Twitch, Google Play, YouTube Music, YouTube and Lampa (Netflix and Prime Video removed from the default shelf). The focused tile gets a white glow ring, mint equalizer bars and floating notes, plus a brand-coloured ambient aura.
 - **Hover music**: a random calm piano loop (8 original, synthesized tracks in the spirit of a cozy block game) on every app focus change; it never repeats the same track twice in a row and stays silent while any app plays media.
-- **Lampa history on the «Фильмы» / «Сериалы» tabs**: Lampa's recently watched titles, read from the history channel Lampa publishes through Android TV's TvProvider, split into films and series by the card type. Posters come from Lampa's own TMDB image mirror, titles and details below. The row is focusable with the remote: **OK opens that title straight in Lampa**.
+- **Lampa history on the «Фильмы» / «Сериалы» tabs**: Lampa's recently watched titles, read from the history channel Lampa publishes through Android TV's TvProvider, split into films and series by the card type. Posters come from Lampa's own TMDB image mirror, titles and details below. The row is focusable with the remote: **OK opens that title straight in Lampa** (those tabs keep the emerald aurora look).
 - Russian translations for the new strings, plus the 8 synthesized hover WAVs in `src/app/assets/audio/`.
+
+![The five app themes and the Movies tab](screenshots/themes.jpg)
+
+*Twitch, Google Play, YouTube Music, YouTube and Lampa (grey), plus the emerald Movies tab.*
 
 ![Lampa history on the Movies tab](screenshots/movies.jpg)
 
@@ -19,6 +24,7 @@ A personal fork of [Free My TV](https://github.com/simbasjungles/free-my-tv), th
 - `src/` — the Free My TV 2.1.0 source tree (upstream files plus this fork's changes; see `src/README.md` and `src/CLAUDE.md`).
 - `build.ps1` — Windows build script without Gradle (`aapt2` → `javac` → `d8` → `zipalign` → `apksigner`, generic config). It expects JDK 17 and Android SDK build-tools 34/platform android-34 in the tools path at the top of the script; adjust that path for your machine.
 - `make_hover_audio.py` — synthesizes the eight original hover loops `src/app/assets/audio/hover_1..8.wav` (numpy only).
+- `make_app_backdrops.py` — draws the five original per-app wallpapers `src/app/assets/backdrops/{twitch,play,ytmusic,youtube,lampa}.jpg` (Pillow + numpy only).
 - `mockup*.png|jpg` — the approved design mockups.
 
 ## Building on Windows

@@ -247,6 +247,16 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private final RectF lampaHitRect = new RectF();
     private int badgeDateKey = -1, badgeDateGen = -1;
     private String badgeDateLabel = "";
+    // Per-app wallpapers in the clock look: the focused shelf app's picture fades in behind the screen, its glass
+    // refracts it, and the clock takes its colours (GlassHome.Theme).
+    private GlassHome.Theme clockTheme = GlassHome.EMERALD;
+    private String appBgTarget = "", appBgPrev = "";
+    private final Spring appBgMix = new Spring(0.42f, 0.92f, 0);
+    private boolean appBgFade, neutralPxReady;
+    private final Paint appBgPaint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
+    private final Paint appBgVeilPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private LinearGradient appBgTopVeil, appBgBottomVeil;
+    private float appBgVeilH = -1;
     // Holding OK on a card: a small menu (hide it, open the app, cancel) on its own layer, drawn only while it shows.
     private static final float MENU_W = 720, MENU_PAD = 44, MENU_INSET = 16, MENU_ROW = 76, MENU_STEP = 80, MENU_R = 36;
     private final Spring menu = new Spring(0.26f, 0.86f, 0), menuPick = new Spring(0.22f, 0.9f, 0);
@@ -1186,6 +1196,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         long up = SystemClock.uptimeMillis();
 
         updateHover(up);
+        updateAppBackdrop();
         settleWhileSliding();
         boolean tilesMoving = step(tileFocus, dt);
         boolean topReorderFrame = reorderTop && reorderAnim;
@@ -1204,6 +1215,19 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             heroDirty = true;       // the cards' text colours too
             statusDirty = true;     // and the corner buttons' glass, on the status layer
             if (glassEasing) scene.setGlassMix(tintMix.value);
+        }
+        // Per-app wallpaper fade: the sky, the slabs' glass and the clock all change together.
+        boolean appBgMoving = appBgMix.step(dt);
+        if (appBgFade) {
+            if (scene.shaded()) scene.setGlassMix(Ui.clamp(appBgMix.value));
+            sky.invalidate();
+            platter.invalidate();
+            heroDirty = true;
+            statusDirty = true;
+            if (!appBgMoving) {
+                appBgPrev = "";
+                appBgFade = false;
+            }
         }
         if (topMoving) status.invalidate();
         heroMoving |= topMoving | cardsMoving;
@@ -1268,7 +1292,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         boolean busy = tilesMoving || statusMoving || heroMoving || drawerItemsMoving || gridMoving || drawerMoving
                 || menuMoving || sheetMoving || toastFading || heroFading || bgFading || nightMoving || tintMoving || sheetOpen
                 || sheet.value > 0.001f || recentMoving || drawerOpen || drawer.value > 0.001f || toast != null || !toasts.isEmpty()
-                || tileFx && !underHidden || npFx;
+                || tileFx && !underHidden || npFx || appBgFade;
         idle = !busy;
         if (busy) Choreographer.getInstance().postFrameCallback(this);
         else Choreographer.getInstance().postFrameCallbackDelayed(this, 1000);
@@ -1531,10 +1555,122 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         // The glass refracts the emerald aurora background (the same analytic picture the sky draws).
         glass.fillImage(neutralFrostPx, Backdrop.FW, Backdrop.FH);
         glass.fillImage(neutralGlassPx, Backdrop.GW, Backdrop.GH);
+        neutralPxReady = true;
         scene.setFrost(neutralFrostPx);
         scene.setGlassImage(neutralGlassPx);
         nightPair = false;
         glassEasing = false;
+        restoreAppGlass();
+    }
+
+    // MARK: - Per-app wallpapers and clock colours (glass clock look)
+
+    /**
+     * Follows the shelf focus in the clock look: the focused app's wallpaper fades in behind the screen (and into the
+     * glass), and the clock takes the app's colours. The Films and Shows tabs and other top modes keep the emerald
+     * aurora.
+     */
+    private void updateAppBackdrop() {
+        HomeApps.Item it = null;
+        if (clockMode() && tab == 0 && !shelf.isEmpty()) {
+            it = shelf.get(Math.max(0, Math.min(shelfIndex, shelf.size() - 1)));
+        }
+        GlassHome.Theme th = it == null ? GlassHome.EMERALD : GlassHome.themeFor(it.key, it.pkg);
+        if (th != clockTheme) {
+            clockTheme = th;
+            heroDirty = true;
+            if (running) heroLayer.invalidate();
+        }
+        String want = it == null ? "" : AppBackdrop.keyFor(it.key, it.pkg);
+        if (want.equals(appBgTarget)) return;
+        String from = appBgTarget;
+        if (appBgFade && appBgMix.value < 0.5f) from = appBgPrev;   // mid-fade: start from whichever end shows more
+        appBgPrev = from;
+        appBgTarget = want;
+        Context c = getContext();
+        if (scene.shaded()) {
+            scene.setGlassImages(glassPixels(c, from), glassPixels(c, want));
+            scene.setFrost(frostPixels(c, want));
+            scene.setGlassMix(0);
+        }
+        appBgMix.snap(0);
+        appBgMix.target = 1;
+        appBgFade = true;
+        heroDirty = true;
+        sky.invalidate();
+        platter.invalidate();
+        statusDirty = true;
+        if (running) {
+            status.invalidate();
+            wake();
+        }
+    }
+
+    /** Puts the active app wallpaper back into the glass (after neutralGlass reset it to the emerald aurora). */
+    private void restoreAppGlass() {
+        if (!scene.shaded() || appBgTarget.isEmpty() && appBgPrev.isEmpty()) return;
+        Context c = getContext();
+        scene.setGlassImages(glassPixels(c, appBgPrev), glassPixels(c, appBgTarget));
+        scene.setFrost(frostPixels(c, appBgTarget));
+        scene.setGlassMix(Ui.clamp(appBgMix.value));
+    }
+
+    private void ensureNeutralPx() {
+        if (neutralPxReady) return;
+        glass.fillImage(neutralFrostPx, Backdrop.FW, Backdrop.FH);
+        glass.fillImage(neutralGlassPx, Backdrop.GW, Backdrop.GH);
+        neutralPxReady = true;
+    }
+
+    private int[] glassPixels(Context c, String key) {
+        ensureNeutralPx();
+        if (key == null || key.isEmpty()) return neutralGlassPx;
+        int[] px = AppBackdrop.glass(c, key);
+        return px != null ? px : neutralGlassPx;
+    }
+
+    private int[] frostPixels(Context c, String key) {
+        ensureNeutralPx();
+        if (key == null || key.isEmpty()) return neutralFrostPx;
+        int[] px = AppBackdrop.frost(c, key);
+        return px != null ? px : neutralFrostPx;
+    }
+
+    /** Draws the app wallpaper(s) over the emerald aurora in the sky layer, cross-fading by appBgMix. */
+    private void drawAppBackdrop(Canvas c) {
+        if (appBgPrev.isEmpty() && appBgTarget.isEmpty()) return;
+        float t = appBgFade ? Ui.clamp(appBgMix.value) : 1f;
+        Bitmap from = appBgPrev.isEmpty() ? null : AppBackdrop.bitmap(getContext(), appBgPrev);
+        Bitmap to = appBgTarget.isEmpty() ? null : AppBackdrop.bitmap(getContext(), appBgTarget);
+        if (from != null && t < 0.999f) {
+            appBgPaint.setAlpha(Math.round(255 * (1 - t)));
+            c.drawBitmap(from, null, screen, appBgPaint);
+        }
+        if (to != null && t > 0.001f) {
+            appBgPaint.setAlpha(Math.round(255 * t));
+            c.drawBitmap(to, null, screen, appBgPaint);
+        }
+        appBgPaint.setAlpha(255);
+        // Soft dark veils at the top and bottom keep the heading, tabs, status icons and the glass shelf readable on
+        // the bright artwork (the middle stays vivid behind the clock's frosted slab).
+        if (from == null && to == null) return;
+        // The veil fades with the artwork's own cover (none left once an app's wallpaper has faded back out).
+        float cover = from != null && to != null ? 1f : to != null ? t : 1 - t;
+        if (cover <= 0.01f) return;
+        if (appBgTopVeil == null || appBgVeilH != h) {
+            appBgTopVeil = new LinearGradient(0, 0, 0, 260 * k, new int[] {0xAA000506, 0x72000506, 0x00000506},
+                    new float[] {0f, 0.52f, 1f}, Shader.TileMode.CLAMP);
+            appBgBottomVeil = new LinearGradient(0, h - 300 * k, 0, h, new int[] {0x00000506, 0x40000506, 0x8C000506},
+                    new float[] {0f, 0.55f, 1f}, Shader.TileMode.CLAMP);
+            appBgVeilH = h;
+        }
+        appBgVeilPaint.setAlpha(Math.round(255 * cover));
+        appBgVeilPaint.setShader(appBgTopVeil);
+        c.drawRect(0, 0, w, 261 * k, appBgVeilPaint);
+        appBgVeilPaint.setShader(appBgBottomVeil);
+        c.drawRect(0, h - 301 * k, w, h, appBgVeilPaint);
+        appBgVeilPaint.setShader(null);
+        appBgVeilPaint.setAlpha(255);
     }
 
     /** The plain background (no photo) as an image for the glass, row by row (`card`: the tint's colour). */
@@ -2779,6 +2915,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         heroChanged |= aim(watchFocus, !sheetOpen && zone == Z_WATCH ? watchIndex : -1, snap);
         heroChanged |= aim(lampaFocus, !sheetOpen && zone == Z_LAMPA ? lampaIndex : -1, snap);
         updateTint();
+        updateAppBackdrop();
         // The row scrolls so the focused card is at most the third one on screen.
         float watchTo = Math.max(0, Math.min(watchIndex - 2, watching.size() - 3));
         if (watchScroll.target != watchTo || snap) {
@@ -5571,6 +5708,8 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private void drawLightSky(Canvas c) {
         // Deep emerald aurora with soft ribbons and drifting particles (GlassHome; cached at half size).
         glass.drawBackground(c, w, h);
+        // The focused shelf app's own wallpaper fades in over it in the clock look.
+        drawAppBackdrop(c);
         if (w >= 0) return;
         long up = SystemClock.uptimeMillis();
         float e = bgFadeAt == 0 ? 1 : fadeEase(bgFadeAt, up);
@@ -5800,13 +5939,16 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             }
         }
         RectF slab = glass.slabRect(k);
-        glass.drawSlab(c, scene, k, slab);
+        // The clock takes the focused app's colours; the emerald look stays for the other tabs, the posters and the
+        // "now playing" face.
+        boolean appClock = tab == 0 && playing.text == null;
+        glass.drawSlab(c, scene, k, slab, appClock ? clockTheme : GlassHome.EMERALD);
         if (tab == 0) {
             // While an app plays music, the slab shows the track instead of the clock.
             if (playing.text != null) {
                 glass.drawNowPlaying(c, k, slab, playing.trackTitle, playing.trackArtist, playing.trackApp, SystemClock.uptimeMillis() / 1000f);
             } else {
-                glass.drawDigits(c, k, slab, clockText);
+                glass.drawDigits(c, k, slab, clockText, clockTheme);
             }
         } else {
             // Movies and Shows: recently watched in Lampa (read from the history channel Lampa publishes on the TV).
