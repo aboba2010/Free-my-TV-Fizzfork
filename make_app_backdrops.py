@@ -404,7 +404,12 @@ def main():
         img = fn()
         path = os.path.join(OUT, key + ".jpg")
         img.save(path, "JPEG", quality=95, subsampling=0, optimize=True)
-        print("%-8s %4d KB" % (key, os.path.getsize(path) // 1024))
+        # Frosted glass copy for the panels in front of the wallpaper: a real Gaussian blur of the full 1920×1080
+        # artwork (radius 32 px), kept at 960×540 for the liquid-glass shader to sample. No pixelation: it is blur.
+        glass = img.filter(ImageFilter.GaussianBlur(radius=32)).resize((960, 540), Image.LANCZOS)
+        gpath = os.path.join(OUT, key + "_glass.jpg")
+        glass.save(gpath, "JPEG", quality=92, subsampling=0, optimize=True)
+        print("%-8s %4d KB  (glass blur %3d KB)" % (key, os.path.getsize(path) // 1024, os.path.getsize(gpath) // 1024))
 
 
 if __name__ == "__main__":

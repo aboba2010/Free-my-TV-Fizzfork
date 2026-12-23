@@ -12,21 +12,30 @@ import java.util.Map;
 
 /**
  * The per-app wallpapers of the glass clock look (assets/backdrops/<key>.jpg, drawn by make_app_backdrops.py):
- * Twitch, Google Play, YouTube Music, YouTube and Lampa. One full-screen picture per app, swapped with a cross-fade
- * when the focus moves along the shelf, while the clock takes the app's colours (GlassHome.Theme). The pictures also
- * feed the liquid glass (480×270) and its frost copy (192×108), cut down once per app.
+ * Twitch, Google Play, YouTube Music, YouTube and Lampa. One full-screen 1920×1080 picture per app, swapped with a
+ * cross-fade when the focus moves along the shelf, while the clock takes the app's colours (GlassHome.Theme).
+ * The liquid glass does not sample the sharp picture: each app also ships a pre-blurred glass copy
+ * (assets/backdrops/<key>_glass.jpg: the full-resolution artwork with a real Gaussian blur of radius 32 px, kept at
+ * 960×540) so the panels in front show a smooth frosted blur, never downscaled pixels.
  */
 final class AppBackdrop {
     private AppBackdrop() {}
 
     private static final String[] KEYS = {"twitch", "play", "ytmusic", "youtube", "lampa"};
-    /** Decoded 1920×1080 wallpapers (8 MB each): the one fading out and the one fading in stay in memory. */
-    private static final LinkedHashMap<String, Bitmap> BITMAPS = new LinkedHashMap<String, Bitmap>(4, 0.75f, true) {
+    /** Decoded 1920×1080 wallpapers (8 MB each): the focused app and its neighbours stay decoded in memory. */
+    private static final LinkedHashMap<String, Bitmap> BITMAPS = new LinkedHashMap<String, Bitmap>(5, 0.75f, true) {
         @Override protected boolean removeEldestEntry(Map.Entry<String, Bitmap> eldest) {
-            return size() > 2;
+            return size() > 3;
         }
     };
     private static final Map<String, int[]> GLASS = new HashMap<>(), FROST = new HashMap<>();
+    /** One background thread prepares wallpapers and glass copies ahead of the focus, so switching never hitches. */
+    private static final java.util.concurrent.ExecutorService PRELOAD =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "app-backdrops");
+                t.setDaemon(true);
+                return t;
+            });
 
     /** The shelf app's wallpaper key ("twitch", "play", "ytmusic", "youtube", "lampa"), or "" for none. */
     static String keyFor(String key, String pkg) {
@@ -45,7 +54,7 @@ final class AppBackdrop {
         return false;
     }
 
-    /** The wallpaper (1280×720), decoded once; null when the app has none (or it can't be read). */
+    /** The sharp wallpaper (1920×1080), decoded once; null when the app has none (or it can't be read). */
     static Bitmap bitmap(Context c, String key) {
         if (!has(key)) return null;
         synchronized (BITMAPS) {
@@ -65,12 +74,30 @@ final class AppBackdrop {
         return b;
     }
 
-    /** The wallpaper cut down to the glass sample size (Backdrop.GW × GH), cached per app. */
+    /** Background: prepares the blurred glass/frost copies of all five wallpapers right after start. */
+    static void preloadAll(Context c) {
+        final Context app = c.getApplicationContext();
+        PRELOAD.execute(() -> {
+            for (String k : KEYS) {
+                glass(app, k);
+                frost(app, k);
+            }
+        });
+    }
+
+    /** Background: decodes one wallpaper ahead of the focus (its neighbours are asked for when the focus moves). */
+    static void prefetch(Context c, String key) {
+        if (!has(key)) return;
+        final Context app = c.getApplicationContext();
+        PRELOAD.execute(() -> bitmap(app, key));
+    }
+
+    /** The pre-blurred glass copy of the wallpaper at Backdrop.GW × GH, cached per app. */
     static int[] glass(Context c, String key) {
         return pixels(c, key, Backdrop.GW, Backdrop.GH, GLASS);
     }
 
-    /** The wallpaper cut down to the frost size (Backdrop.FW × FH), cached per app. */
+    /** The same blurred artwork at the frost size (Backdrop.FW × FH), cached per app. */
     static int[] frost(Context c, String key) {
         return pixels(c, key, Backdrop.FW, Backdrop.FH, FROST);
     }
@@ -81,15 +108,74 @@ final class AppBackdrop {
             int[] px = cache.get(key);
             if (px != null) return px;
         }
-        Bitmap b = bitmap(c, key);
-        if (b == null) return null;
-        Bitmap small = Bitmap.createScaledBitmap(b, w, h, true);
+        // The blurred glass copy first (a real Gaussian blur of the full-resolution artwork); a sharp fallback only
+        // if that file is missing.
+        Bitmap src = load(c, "backdrops/" + key + "_glass.jpg");
+        boolean sharp = false;
+        if (src == null) {
+            src = bitmap(c, key);
+            sharp = true;
+        }
+        if (src == null) return null;
+        Bitmap small = Bitmap.createScaledBitmap(src, w, h, true);
         int[] px = new int[w * h];
         small.getPixels(px, 0, w, 0, 0, w, h);
-        if (small != b) small.recycle();
+        if (small != src) small.recycle();
+        if (sharp && cache == GLASS) px = blur(px, w, h, 16, 2);
         synchronized (cache) {
             cache.put(key, px);
         }
         return px;
+    }
+
+    private static Bitmap load(Context c, String asset) {
+        try (InputStream in = c.getApplicationContext().getAssets().open(asset)) {
+            return BitmapFactory.decodeStream(in);
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
+    }
+
+    /** Fallback blur for an app without a pre-blurred glass file: separable box blur, two passes (rounded edges). */
+    private static int[] blur(int[] px, int w, int h, int radius, int passes) {
+        int[] a = px.clone(), b = new int[px.length];
+        int win = 2 * radius + 1, half = win / 2;
+        for (int pass = 0; pass < passes; pass++) {
+            for (int y = 0; y < h; y++) {
+                int base = y * w, r = 0, g = 0, bl = 0;
+                for (int i = -radius; i <= radius; i++) {
+                    int c = a[base + Math.max(0, Math.min(w - 1, i))];
+                    r += (c >> 16) & 255;
+                    g += (c >> 8) & 255;
+                    bl += c & 255;
+                }
+                for (int x = 0; x < w; x++) {
+                    b[base + x] = 0xFF000000 | (((r + half) / win) << 16) | (((g + half) / win) << 8) | ((bl + half) / win);
+                    int out = a[base + Math.max(0, x - radius)];
+                    int in = a[base + Math.min(w - 1, x + radius + 1)];
+                    r += ((in >> 16) & 255) - ((out >> 16) & 255);
+                    g += ((in >> 8) & 255) - ((out >> 8) & 255);
+                    bl += (in & 255) - (out & 255);
+                }
+            }
+            for (int x = 0; x < w; x++) {
+                int r = 0, g = 0, bl = 0;
+                for (int i = -radius; i <= radius; i++) {
+                    int c = b[Math.max(0, Math.min(h - 1, i)) * w + x];
+                    r += (c >> 16) & 255;
+                    g += (c >> 8) & 255;
+                    bl += c & 255;
+                }
+                for (int y = 0; y < h; y++) {
+                    a[y * w + x] = 0xFF000000 | (((r + half) / win) << 16) | (((g + half) / win) << 8) | ((bl + half) / win);
+                    int out = b[Math.max(0, y - radius) * w + x];
+                    int in = b[Math.min(h - 1, y + radius + 1) * w + x];
+                    r += ((in >> 16) & 255) - ((out >> 16) & 255);
+                    g += ((in >> 8) & 255) - ((out >> 8) & 255);
+                    bl += (in & 255) - (out & 255);
+                }
+            }
+        }
+        return a;
     }
 }

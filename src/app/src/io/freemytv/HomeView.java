@@ -104,7 +104,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private static final float SHELF_PAD = 40, TILE_GAP = 48;
     private static final float TILE_RADIUS = 22;
     // Tile focus (Apple TV style): it grows from the center and its shadow drops (it "rises" toward the viewer).
-    private static final float FOCUS_GROW = 0.2f;
+    private static final float FOCUS_GROW = 0.16f;
     // Corner capsule.
     // Corner capsule: the height and top offset of the tvOS tab bar (68 and 46).
     private static final float CAPSULE_TOP = 46, CAPSULE_H = 68, BUTTON = 56;
@@ -251,7 +251,10 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     // refracts it, and the clock takes its colours (GlassHome.Theme).
     private GlassHome.Theme clockTheme = GlassHome.EMERALD;
     private String appBgTarget = "", appBgPrev = "";
-    private final Spring appBgMix = new Spring(0.42f, 0.92f, 0);
+    /** Wallpaper cross-fade: smoothstep over 0.9 s (starts and ends gently, no bounce, no snap). */
+    private static final long APP_BG_FADE_MS = 900;
+    private long appBgAt;
+    private float appBgT;         // 0 = old wallpaper, 1 = new one
     private boolean appBgFade, neutralPxReady;
     private final Paint appBgPaint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
     private final Paint appBgVeilPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -807,6 +810,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             heroLayer.invalidate();
             wake();
         });
+        AppBackdrop.preloadAll(a);   // blur copies of all five wallpapers in the background, before the first switch
         setLightButtons(HomeApps.topButtons(null));
         recs.setLight(true);
         recs.setBlur(Prefs.blur());   // before anything asks for a backdrop
@@ -1216,15 +1220,16 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             statusDirty = true;     // and the corner buttons' glass, on the status layer
             if (glassEasing) scene.setGlassMix(tintMix.value);
         }
-        // Per-app wallpaper fade: the sky, the slabs' glass and the clock all change together.
-        boolean appBgMoving = appBgMix.step(dt);
+        // Per-app wallpaper fade: the sky, the slabs' glass and the clock all change together, eased over 0.9 s.
         if (appBgFade) {
-            if (scene.shaded()) scene.setGlassMix(Ui.clamp(appBgMix.value));
+            float x = Math.min(1f, Math.max(0f, (up - appBgAt) / (float) APP_BG_FADE_MS));
+            appBgT = x * x * (3 - 2 * x);
+            if (scene.shaded()) scene.setGlassMix(appBgT);
             sky.invalidate();
             platter.invalidate();
             heroDirty = true;
             statusDirty = true;
-            if (!appBgMoving) {
+            if (x >= 1f) {
                 appBgPrev = "";
                 appBgFade = false;
             }
@@ -1584,17 +1589,22 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         String want = it == null ? "" : AppBackdrop.keyFor(it.key, it.pkg);
         if (want.equals(appBgTarget)) return;
         String from = appBgTarget;
-        if (appBgFade && appBgMix.value < 0.5f) from = appBgPrev;   // mid-fade: start from whichever end shows more
+        if (appBgFade && appBgT < 0.5f) from = appBgPrev;   // mid-fade: start from whichever end shows more
         appBgPrev = from;
         appBgTarget = want;
+        // Decode the focused app's neighbours ahead of time on the background thread: no decode hitch on the next move.
+        for (int j = Math.max(0, shelfIndex - 1); j <= Math.min(shelf.size() - 1, shelfIndex + 1); j++) {
+            HomeApps.Item o = shelf.get(j);
+            AppBackdrop.prefetch(getContext(), AppBackdrop.keyFor(o.key, o.pkg));
+        }
         Context c = getContext();
         if (scene.shaded()) {
             scene.setGlassImages(glassPixels(c, from), glassPixels(c, want));
             scene.setFrost(frostPixels(c, want));
             scene.setGlassMix(0);
         }
-        appBgMix.snap(0);
-        appBgMix.target = 1;
+        appBgAt = android.os.SystemClock.uptimeMillis();
+        appBgT = 0f;
         appBgFade = true;
         heroDirty = true;
         sky.invalidate();
@@ -1612,7 +1622,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         Context c = getContext();
         scene.setGlassImages(glassPixels(c, appBgPrev), glassPixels(c, appBgTarget));
         scene.setFrost(frostPixels(c, appBgTarget));
-        scene.setGlassMix(Ui.clamp(appBgMix.value));
+        scene.setGlassMix(appBgFade ? Ui.clamp(appBgT) : 1f);
     }
 
     private void ensureNeutralPx() {
@@ -1636,17 +1646,25 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         return px != null ? px : neutralFrostPx;
     }
 
-    /** Draws the app wallpaper(s) over the emerald aurora in the sky layer, cross-fading by appBgMix. */
+    /** Draws the app wallpaper(s) over the emerald aurora in the sky layer, cross-fading by appBgT. */
     private void drawAppBackdrop(Canvas c) {
         if (appBgPrev.isEmpty() && appBgTarget.isEmpty()) return;
-        float t = appBgFade ? Ui.clamp(appBgMix.value) : 1f;
+        float t = appBgFade ? Ui.clamp(appBgT) : 1f;
         Bitmap from = appBgPrev.isEmpty() ? null : AppBackdrop.bitmap(getContext(), appBgPrev);
         Bitmap to = appBgTarget.isEmpty() ? null : AppBackdrop.bitmap(getContext(), appBgTarget);
+        // Proper cross-fade: the old wallpaper stays opaque underneath, the new one fades in over it (the emerald
+        // aurora only shows through when there is no old wallpaper, or when fading back to it).
         if (from != null && t < 0.999f) {
-            appBgPaint.setAlpha(Math.round(255 * (1 - t)));
-            c.drawBitmap(from, null, screen, appBgPaint);
-        }
-        if (to != null && t > 0.001f) {
+            if (to != null) {
+                appBgPaint.setAlpha(255);
+                c.drawBitmap(from, null, screen, appBgPaint);
+                appBgPaint.setAlpha(Math.round(255 * t));
+                c.drawBitmap(to, null, screen, appBgPaint);
+            } else {
+                appBgPaint.setAlpha(Math.round(255 * (1 - t)));
+                c.drawBitmap(from, null, screen, appBgPaint);
+            }
+        } else if (to != null && t > 0.001f) {
             appBgPaint.setAlpha(Math.round(255 * t));
             c.drawBitmap(to, null, screen, appBgPaint);
         }
@@ -1998,7 +2016,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             tileSlide = new Spring[list.size()];
             tileRects = new RectF[list.size()];
             for (int i = 0; i < tileFocus.length; i++) {
-                tileFocus[i] = new Spring(0.34f, 0.74f, 0);
+                tileFocus[i] = new Spring(0.46f, 0.92f, 0);   // smooth glide instead of a quick bouncy snap
                 tileSlide[i] = new Spring(0.32f, 0.86f, 0);
                 tileRects[i] = new RectF();
             }
