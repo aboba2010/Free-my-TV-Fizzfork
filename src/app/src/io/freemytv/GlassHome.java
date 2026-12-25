@@ -862,60 +862,239 @@ final class GlassHome {
     private final Paint npLabel = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
     private final Paint npBar = new Paint(Paint.ANTI_ALIAS_FLAG);
 
+    // ------------------------------------------------------------------ the mini player on the clock slab
+
+    /** The mini player's buttons, left to right: previous track, pause or play, next track. */
+    static final int NOW_PREV = 0, NOW_TOGGLE = 1, NOW_NEXT = 2, NOW_BUTTONS = 3;
+    private static final float NOW_COVER = 320, NOW_COVER_X = 84, NOW_COVER_Y = 117, NOW_COL_X = 460;
+    private static final float NOW_SKIP_R = 36, NOW_TOGGLE_R = 46, NOW_BUTTON_GAP = 26, NOW_BUTTON_Y = 370;
+    private static final float NOW_LABEL_BASE = 98, NOW_TITLE_BASE = 184, NOW_SUB_BASE = 240, NOW_BAR_Y = 280;
+
+    /** Where the mini player's cover art sits on the slab. */
+    static void slabNowCoverRect(RectF out, float k, RectF slab) {
+        float x = slab.left + NOW_COVER_X * k, y = slab.top + NOW_COVER_Y * k, s = NOW_COVER * k;
+        out.set(x, y, x + s, y + s);
+    }
+
+    private static float nowRadius(int i) {
+        return i == NOW_TOGGLE ? NOW_TOGGLE_R : NOW_SKIP_R;
+    }
+
+    /** The centre of mini-player button `i`: the three sit in a row under the progress line, starting at the text column. */
+    private static float nowButtonCx(float k, RectF slab, int i) {
+        float x = slab.left + (NOW_COL_X + NOW_SKIP_R) * k;
+        for (int j = 1; j <= i; j++) x += (nowRadius(j - 1) + nowRadius(j) + NOW_BUTTON_GAP) * k;
+        return x;
+    }
+
+    /** Mini-player button `i`'s round area on the slab: HomeView's hit test, touch and TalkBack share it. */
+    static void slabNowButtonRect(RectF out, float k, RectF slab, int i) {
+        float cx = nowButtonCx(k, slab, i), cy = slab.top + NOW_BUTTON_Y * k, r = nowRadius(i) * k;
+        out.set(cx - r, cy - r, cx + r, cy + r);
+    }
+
+    private final Path nowPath = new Path();
+    private BitmapShader coverShader;   // the mini player's cover art, mapped onto its rounded square
+    private Bitmap coverArt;
+
     /**
-     * The slab's "now playing" face, shown instead of the clock while an app plays music: a small mint label with
-     * bouncing level bars, the track title in the clock face (shrunk to fit the slab) and the artist · app line below.
-     * `t` is the time in seconds, driving the bars.
+     * The mini player that takes the clock's place on the Explore tab while an app plays music (or a track paused from
+     * here): the track's cover art at the left, then a mint "NOW PLAYING" label with bouncing level bars, the title in
+     * bold with the mint gradient (shrunk to fit), the artist · app line and a progress bar. Below, three round glass
+     * buttons: previous, pause (or play, when paused) and next; the focused one (`focused`, springs `focus` 0..1) grows
+     * a touch with the warm halo and a white rim, as the Search tab's field does. `t` is the time in seconds, driving
+     * the bars and nothing else: the progress comes from `positionMs` / `durationMs`.
      */
-    void drawNowPlaying(Canvas c, float k, RectF slab, String title, String artist, String app, float t) {
-        float cx = slab.centerX(), top = slab.top, maxW = slab.width() - 240 * k;
-        // Small mint label with four level bars, centred above the title.
+    void drawNowPlaying(Canvas c, float k, RectF slab, String title, String artist, String app, float t,
+            Bitmap cover, boolean playing, long positionMs, long durationMs, int focused, Spring[] focus) {
+        float top = slab.top, colX = slab.left + NOW_COL_X * k, maxW = slab.right - 92 * k - colX;
+
+        // --- cover art: a rounded square with a soft dark halo and a glassy rim; a note tile when the app gives none.
+        slabNowCoverRect(listPoster, k, slab);
+        float covR = 32 * k;
+        listStroke.setStyle(Paint.Style.STROKE);
+        listStroke.setStrokeCap(Paint.Cap.BUTT);
+        listRing.set(listPoster);
+        listRing.inset(-4 * k, -4 * k);
+        listStroke.setStrokeWidth(10 * k);
+        listStroke.setColor(0x40000000);
+        c.drawRoundRect(listRing, covR + 4 * k, covR + 4 * k, listStroke);
+        if (cover != null && cover.getWidth() > 0 && cover.getHeight() > 0) {
+            if (coverShader == null || coverArt != cover) {
+                coverShader = new BitmapShader(cover, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+                coverArt = cover;
+            }
+            float cw = listPoster.width(), ch = listPoster.height();
+            float sc = Math.max(cw / cover.getWidth(), ch / cover.getHeight());
+            listMatrix.setScale(sc, sc);
+            listMatrix.postTranslate(listPoster.left + (cw - cover.getWidth() * sc) / 2f,
+                    listPoster.top + (ch - cover.getHeight() * sc) / 2f);
+            coverShader.setLocalMatrix(listMatrix);
+            listBitmap.setShader(coverShader);
+            c.drawRoundRect(listPoster, covR, covR, listBitmap);
+            listBitmap.setShader(null);
+        } else {
+            glassFill(c, listPoster, covR, 0xFF0C1730, 0.55f, 1f);
+            listFill.setShader(new LinearGradient(listPoster.left, listPoster.top, listPoster.right, listPoster.bottom,
+                    0xFF1D4257, 0xFF0C2135, Shader.TileMode.CLAMP));
+            c.drawRoundRect(listPoster, covR, covR, listFill);
+            listFill.setShader(null);
+            drawNote(c, listPoster.centerX() - 14 * k, listPoster.centerY() + 36 * k, 170 * k, 0x99D8FFF0);
+        }
+        // A glassy rim and a soft top sheen over the cover.
+        listFill.setShader(new LinearGradient(0, listPoster.top, 0, listPoster.top + listPoster.height() * 0.45f,
+                0x38FFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
+        c.drawRoundRect(listPoster, covR, covR, listFill);
+        listFill.setShader(null);
+        listStroke.setStrokeWidth(2 * k);
+        listStroke.setColor(0x66FFFFFF);
+        c.drawRoundRect(listPoster, covR, covR, listStroke);
+
+        // --- the mint label with four level bars (still while paused).
+        listFill.setStyle(Paint.Style.FILL);
         npLabel.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
-        npLabel.setTextSize(30 * k);
+        npLabel.setTextSize(24 * k);
         npLabel.setLetterSpacing(0.16f);
         npLabel.setColor(0xCC8FF5CF);
+        npLabel.setTextAlign(Paint.Align.LEFT);
         String label = Ui.tr("Now playing").toUpperCase(java.util.Locale.ROOT);
-        float lw = npLabel.measureText(label), barsW = 44 * k, gap = 18 * k;
-        float ly = top + 108 * k, lx = cx - (lw + barsW + gap) / 2f;
+        float barsW = 46 * k, gap = 16 * k, ly = top + NOW_LABEL_BASE * k;
         for (int i = 0; i < 4; i++) {
-            float lvl = 0.35f + 0.65f * Math.abs((float) Math.sin(t * (3.4f + i * 0.7f) + i * 1.1f));
-            float bh = 30 * k * lvl, bx = lx + i * 11 * k;
+            float lvl = playing ? 0.35f + 0.65f * Math.abs((float) Math.sin(t * (3.4f + i * 0.7f) + i * 1.1f)) : 0.35f;
+            float bh = 26 * k * lvl, bx = colX + i * 12 * k;
+            npBar.setShader(null);
             npBar.setColor(0xFF7CF0C4);
-            c.drawRoundRect(bx, ly - bh, bx + 6 * k, ly, 3 * k, 3 * k, npBar);
+            c.drawRoundRect(bx, ly - 4 * k - bh, bx + 6.5f * k, ly - 4 * k, 3 * k, 3 * k, npBar);
         }
-        c.drawText(label, lx + barsW + gap, ly, npLabel);
+        c.drawText(label, colX + barsW + gap, ly, npLabel);
+        npLabel.setLetterSpacing(0f);
 
-        // Title: the clock face, shrunk to fit one line, with the mint gradient.
+        // --- the title: bold, the mint gradient across its own width, shrunk to fit the line.
         String t1 = title == null ? "" : title.trim();
-        npPaint.setTypeface(clockFace);
-        float size = 150 * k;
+        if (t1.isEmpty() && app != null) t1 = app.trim();
+        npPaint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+        npPaint.setTextAlign(Paint.Align.LEFT);
+        float size = 52 * k;
         npPaint.setTextSize(size);
         float tw = npPaint.measureText(t1);
         if (tw > maxW && tw > 0) {
-            size = Math.max(64 * k, size * maxW / tw);
+            size = Math.max(34 * k, size * maxW / tw);
             npPaint.setTextSize(size);
+            tw = npPaint.measureText(t1);
         }
-        if (npPaint.measureText(t1) > maxW) t1 = fit(t1, npPaint, maxW);
-        float base = top + 330 * k;
-        npPaint.setShader(new LinearGradient(cx - maxW / 2f, 0, cx + maxW / 2f, 0,
+        if (tw > maxW) {
+            t1 = fit(t1, npPaint, maxW);
+            tw = npPaint.measureText(t1);
+        }
+        npPaint.setShader(new LinearGradient(colX, 0, colX + Math.max(tw, 1f), 0,
                 new int[] {0xFFEFFFF8, 0xFFB8F8D6, 0xFF6FEFC0}, new float[] {0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
-        npPaint.setTextAlign(Paint.Align.CENTER);
-        c.drawText(t1, cx, base, npPaint);
+        c.drawText(t1, colX, top + NOW_TITLE_BASE * k, npPaint);
         npPaint.setShader(null);
-        npPaint.setTextAlign(Paint.Align.LEFT);
 
-        // Artist · app below.
+        // --- artist · app below.
         String sub = artist == null ? "" : artist.trim();
-        if (app != null && !app.trim().isEmpty()) sub = sub.isEmpty() ? app.trim() : sub + " · " + app.trim();
+        String appTrim = app == null ? "" : app.trim();
+        if (!appTrim.isEmpty() && !sub.equals(appTrim)) sub = sub.isEmpty() ? appTrim : sub + " · " + appTrim;
         if (!sub.isEmpty()) {
             npPaint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.NORMAL));
-            npPaint.setTextSize(44 * k);
+            npPaint.setTextSize(34 * k);
             npPaint.setColor(0xD9E2F4EE);
             if (npPaint.measureText(sub) > maxW) sub = fit(sub, npPaint, maxW);
-            npPaint.setTextAlign(Paint.Align.CENTER);
-            c.drawText(sub, cx, top + 412 * k, npPaint);
-            npPaint.setTextAlign(Paint.Align.LEFT);
+            c.drawText(sub, colX, top + NOW_SUB_BASE * k, npPaint);
         }
+
+        // --- the progress line (only when the app gives the track's length): glass track, mint played part, a knob.
+        if (durationMs > 0) {
+            float by = top + NOW_BAR_Y * k, bh = 7 * k, br = bh / 2f;
+            float ratio = Math.max(0f, Math.min(1f, positionMs / (float) durationMs));
+            npBar.setShader(null);
+            npBar.setColor(0x2EFFFFFF);
+            c.drawRoundRect(colX, by, colX + maxW, by + bh, br, br, npBar);
+            float played = maxW * ratio;
+            if (played > 0.5f) {
+                npBar.setShader(new LinearGradient(colX, 0, colX + maxW, 0, 0xFF9BF5D2, 0xFF6FEFC0, Shader.TileMode.CLAMP));
+                c.drawRoundRect(colX, by, colX + Math.max(played, bh), by + bh, br, br, npBar);
+                npBar.setShader(null);
+            }
+            if (ratio > 0f) {
+                npBar.setColor(0xFFFFFFFF);
+                c.drawCircle(colX + Math.max(bh / 2f, Math.min(maxW - bh / 2f, played)), by + br, 8 * k, npBar);
+            }
+        }
+
+        // --- the three round glass buttons: previous, pause/play, next.
+        for (int i = 0; i < NOW_BUTTONS; i++) {
+            slabNowButtonRect(listPoster, k, slab, i);
+            float fi = i == focused && focus != null && i < focus.length ? Math.max(0f, Math.min(1f, focus[i].value)) : 0f;
+            float grow = 4 * k * fi;
+            listPoster.inset(-grow, -grow);
+            float br = listPoster.width() / 2f, ox = listPoster.centerX(), oy = listPoster.centerY();
+            if (fi > 0.01f) {
+                // Focused: the warm amber halo, as around the Search tab's field and voice orb.
+                listStroke.setStyle(Paint.Style.STROKE);
+                listStroke.setStrokeWidth(12 * k);
+                listStroke.setColor(argb(0.16f * fi, 255, 195, 90));
+                c.drawCircle(ox, oy, br + 3 * k, listStroke);
+                listStroke.setStrokeWidth(6 * k);
+                listStroke.setColor(argb(0.32f * fi, 255, 210, 120));
+                c.drawCircle(ox, oy, br + 3 * k, listStroke);
+            }
+            glassFill(c, listPoster, br, 0xFF0C1730, 0.52f, 1f);
+            listFill.setShader(new LinearGradient(0, listPoster.top, 0, listPoster.bottom,
+                    0x8C040A16, 0x30040A16, Shader.TileMode.CLAMP));
+            c.drawCircle(ox, oy, br, listFill);
+            listFill.setShader(null);
+            listStroke.setStyle(Paint.Style.STROKE);
+            listStroke.setStrokeWidth((1.8f + 0.9f * fi) * k);
+            listStroke.setColor(fi > 0.01f ? argb(0.45f + 0.5f * fi, 255, 255, 255) : 0x99FFFFFF);
+            c.drawCircle(ox, oy, br, listStroke);
+
+            // The glyph: the skip buttons' radius is the design unit (36 px), the play/pause one is a little larger.
+            float gs = nowRadius(i) / NOW_SKIP_R * (1f + 0.05f * fi) * k;
+            int ink = 0xFFF4FFF8;
+            listFill.setStyle(Paint.Style.FILL);
+            listFill.setShader(null);
+            listFill.setColor(ink);
+            if (i == NOW_PREV || i == NOW_NEXT) {
+                float dir = i == NOW_PREV ? -1f : 1f;   // the bar is on the outside edge, the triangle points away from it
+                float bw = 5.5f * gs, bh2 = 24 * gs, barX = ox + dir * 15.5f * gs;
+                c.drawRoundRect(barX - bw / 2, oy - bh2 / 2, barX + bw / 2, oy + bh2 / 2, 2.5f * gs, 2.5f * gs, listFill);
+                nowPath.reset();
+                float tipX = ox + dir * 6f * gs, baseX = ox - dir * 13f * gs;
+                nowPath.moveTo(tipX, oy);
+                nowPath.lineTo(baseX, oy - 12f * gs);
+                nowPath.lineTo(baseX, oy + 12f * gs);
+                nowPath.close();
+                c.drawPath(nowPath, listFill);
+                listStroke.setStyle(Paint.Style.STROKE);
+                listStroke.setStrokeWidth(3.5f * gs);
+                listStroke.setStrokeJoin(Paint.Join.ROUND);
+                listStroke.setColor(ink);
+                c.drawPath(nowPath, listStroke);
+                listStroke.setStrokeJoin(Paint.Join.MITER);
+            } else if (playing) {
+                // Pause: two rounded bars.
+                float w = 9 * gs, h = 36 * gs, gap2 = 7 * gs, r2 = 3 * gs;
+                c.drawRoundRect(ox - gap2 / 2 - w, oy - h / 2, ox - gap2 / 2, oy + h / 2, r2, r2, listFill);
+                c.drawRoundRect(ox + gap2 / 2, oy - h / 2, ox + gap2 / 2 + w, oy + h / 2, r2, r2, listFill);
+            } else {
+                // Play: a right-pointing triangle, a touch right of centre so it looks centred.
+                nowPath.reset();
+                nowPath.moveTo(ox - 9 * gs, oy - 18 * gs);
+                nowPath.lineTo(ox - 9 * gs, oy + 18 * gs);
+                nowPath.lineTo(ox + 20 * gs, oy);
+                nowPath.close();
+                c.drawPath(nowPath, listFill);
+                listStroke.setStyle(Paint.Style.STROKE);
+                listStroke.setStrokeWidth(4 * gs);
+                listStroke.setStrokeJoin(Paint.Join.ROUND);
+                listStroke.setColor(ink);
+                c.drawPath(nowPath, listStroke);
+                listStroke.setStrokeJoin(Paint.Join.MITER);
+            }
+        }
+        listStroke.setStyle(Paint.Style.FILL);
+        listFill.setStyle(Paint.Style.FILL);
     }
 
     /** A quiet message on the slab (a tab with nothing to show yet): a mint title and up to two soft lines. */
@@ -953,6 +1132,7 @@ final class GlassHome {
     private final Matrix listMatrix = new Matrix();
     private final RectF listPoster = new RectF();
     private final RectF listRing = new RectF();   // not `rect`: slabRect() hands out `rect` as the slab itself
+    private final RectF listOrb = new RectF(), listOrbRing = new RectF();   // the Search tab's voice button
     private final Typeface listBold = Typeface.create(Typeface.DEFAULT, Typeface.BOLD);
     private LinearGradient listHeadGrad;
     private float listHeadK;
@@ -1074,30 +1254,66 @@ final class GlassHome {
         }
     }
 
-    /** Where the Search tab's prompt field sits on the slab: HomeView's overlay, hit test, TalkBack and the panel share it. */
-    static void slabSearchField(RectF out, float k, RectF slab) {
-        out.set(slab.left + 64 * k, slab.top + 122 * k, slab.right - 64 * k, slab.top + 210 * k);
-    }
-
-    /** The Search tab's results: one row of six cards (the rest of the right side is the date badge's; up to twelve
-     *  results scroll in as the focus moves along). */
-    static final float SEARCH_CARD_W = 158;
+    /** Horizontal gap between the prompt field and the voice orb at its right; the orb is as tall as the field. */
+    static final float SEARCH_ORB = 88, SEARCH_ORB_GAP = 20;
+    /** Vertical positions on the slab: at rest the prompt field sits at 122 and the result grid at 232; while the
+     *  TV's keyboard is up (compact) both move up so the field and the suggestions stay above it (it starts about
+     *  620 px down the screen). */
+    private static final float SEARCH_FIELD_TOP = 122, SEARCH_FIELD_H = 88, SEARCH_COMPACT_FIELD_TOP = 16;
+    static final float SEARCH_CARD_W = 158, SEARCH_COMPACT_CARD_W = 136;
     private static final float SEARCH_CARD_H = 237, SEARCH_GRID_TOP = 232, SEARCH_CARD_TEXT = 56;
-    private static final int SEARCH_VISIBLE = 6;
-    /** The pitch is seven slots wide: six cards, then a gap before the date badge. */
+    private static final float SEARCH_COMPACT_CARD_H = 204, SEARCH_COMPACT_GRID_TOP = 112, SEARCH_COMPACT_CARD_TEXT = 50;
+    static final int SEARCH_VISIBLE = 6, SEARCH_COMPACT_VISIBLE = 8;
+    /** Pitch slots: at rest the pitch is seven slots wide (six cards, then a gap before the date badge); compact,
+     *  eight smaller cards share seven gaps across the whole slab. */
     private static final float SEARCH_PITCH_SLOTS = 7;
 
-    /** Distance between two result cards: six cards, then the space for the date badge. */
-    private static float searchPitch(float k, RectF slab) {
-        float left = slab.left + 64 * k, right = slab.right - 64 * k;
-        return (right - left - SEARCH_CARD_W * k) / SEARCH_PITCH_SLOTS;
+    private static float lerp(float a, float b, float t) {
+        return a + (b - a) * t;
     }
 
-    /** Result `i`'s card (poster with its title and details below) on the slab: HomeView's hit test and TalkBack share it. */
-    static void slabSearchResultRect(RectF out, float k, RectF slab, int i, float scroll) {
-        float x = slab.left + 64 * k + (i - scroll) * searchPitch(k, slab);
-        float y = slab.top + SEARCH_GRID_TOP * k;
-        out.set(x, y, x + SEARCH_CARD_W * k, y + (SEARCH_CARD_H + SEARCH_CARD_TEXT) * k);
+    /** Where the Search tab's prompt field sits on the slab, at `compact` 0 (at rest) to 1 (keyboard up): HomeView's
+     *  overlay, hit test, TalkBack and the panel share it. The voice orb takes the right end of the row. */
+    static void slabSearchField(RectF out, float k, RectF slab, float compact) {
+        float c = Math.max(0f, Math.min(1f, compact));
+        float top = slab.top + lerp(SEARCH_FIELD_TOP, SEARCH_COMPACT_FIELD_TOP, c) * k;
+        out.set(slab.left + 64 * k, top, slab.right - 64 * k - (SEARCH_ORB + SEARCH_ORB_GAP) * k, top + SEARCH_FIELD_H * k);
+    }
+
+    /** The voice-search orb beside the prompt field: the right end of the field's row, as tall as the field. */
+    static void slabSearchMic(RectF out, float k, RectF slab, float compact) {
+        float c = Math.max(0f, Math.min(1f, compact));
+        float top = slab.top + lerp(SEARCH_FIELD_TOP, SEARCH_COMPACT_FIELD_TOP, c) * k;
+        float w = SEARCH_ORB * k;
+        out.set(slab.right - 64 * k - w, top, slab.right - 64 * k, top + w);
+    }
+
+    private static float searchCardW(float k, float c) {
+        return lerp(SEARCH_CARD_W, SEARCH_COMPACT_CARD_W, c) * k;
+    }
+
+    private static float searchCardH(float k, float c) {
+        return lerp(SEARCH_CARD_H, SEARCH_COMPACT_CARD_H, c) * k;
+    }
+
+    private static float searchGridTop(float k, float c) {
+        return lerp(SEARCH_GRID_TOP, SEARCH_COMPACT_GRID_TOP, c) * k;
+    }
+
+    /** Distance between two result cards at compactness `c` (0 = six large cards and the date badge's slot, 1 = eight
+     *  smaller cards across the slab). */
+    private static float searchPitch(float k, RectF slab, float c) {
+        float left = slab.left + 64 * k, right = slab.right - 64 * k;
+        return (right - left - searchCardW(k, c)) / SEARCH_PITCH_SLOTS;
+    }
+
+    /** Result `i`'s card (poster with its title and details below) on the slab: HomeView's hit test and TalkBack
+     *  share it. `compact` is the Search panel's compactness (0 at rest). */
+    static void slabSearchResultRect(RectF out, float k, RectF slab, int i, float scroll, float compact) {
+        float c = Math.max(0f, Math.min(1f, compact));
+        float x = slab.left + 64 * k + (i - scroll) * searchPitch(k, slab, c);
+        float y = slab.top + searchGridTop(k, c);
+        out.set(x, y, x + searchCardW(k, c), y + searchCardH(k, c) + lerp(SEARCH_CARD_TEXT, SEARCH_COMPACT_CARD_TEXT, c) * k);
     }
 
     /**
@@ -1105,41 +1321,54 @@ final class GlassHome {
      * frosted prompt field with a little golden magnifying glass and the typed title or the hint, and either a quiet
      * note (the prompt, "Searching…", nothing found, or the error) or the row of TMDB results under the field. The
      * typed text is drawn here while the transparent EditText over the field only receives the keyboard and IME.
-     * Under the focus (`fieldFocused`, spring `fieldFocus` 0..1) the field grows a warm halo and a caret; under the
-     * focus a result card grows and gets a white glow ring like the history posters.
+     * Under the focus (`fieldFocused` / `micFocused`, springs `fieldFocus` / `micFocus` 0..1) the field grows a warm
+     * halo and a caret, and the voice-search orb beside it a halo; under the focus a result card grows and gets a
+     * white glow ring like the history posters. `compact` (0..1, the editing spring) fades the caption and title out
+     * and lifts the field to the top, with eight smaller result cards above the TV's keyboard.
      */
     void drawSearchPanel(Canvas c, float k, RectF slab, String title, String caption, String query, String hint,
-            String note, boolean fieldFocused, float fieldFocus, String[] titles, String[] metas, Bitmap[] posters,
-            PosterArt art, int count, int focused, float resultFocused, float scroll) {
+            String note, boolean fieldFocused, float fieldFocus, boolean micFocused, float micFocus, float compact,
+            String[] titles, String[] metas, Bitmap[] posters, PosterArt art, int count, int focused,
+            float resultFocused, float scroll) {
         float left = slab.left + 64 * k, top = slab.top;
+        float cc = Math.max(0f, Math.min(1f, compact));
         int ar = (listAccent >> 16) & 255, ag = (listAccent >> 8) & 255, ab = listAccent & 255;
-        npLabel.setTypeface(listBold);
-        npLabel.setTextSize(22 * k);
-        npLabel.setLetterSpacing(0.14f);
-        npLabel.setColor(listAccent != 0 ? argb(0.92f, Math.min(255, ar + 70), Math.min(255, ag + 55), Math.min(255, ab + 35))
-                : 0xCC8FF5CF);
-        npLabel.setTextAlign(Paint.Align.LEFT);
-        c.drawText(caption, left, top + 42 * k, npLabel);
-        npLabel.setLetterSpacing(0f);
-        if (listHeadGrad == null || listHeadK != k || listHeadAccent != listAccent) {
-            int c0 = listAccent != 0 ? argb(1f, Math.min(255, ar + 150), Math.min(255, ag + 150), Math.min(255, ab + 150)) : 0xFFEFFFF8;
-            int c1 = listAccent != 0 ? argb(1f, Math.min(255, ar + 90), Math.min(255, ag + 90), Math.min(255, ab + 90)) : 0xFFB8F8D6;
-            int c2 = listAccent != 0 ? listAccent : 0xFF6FEFC0;
-            listHeadGrad = new LinearGradient(left, 0, left + 620 * k, 0,
-                    new int[] {c0, c1, c2}, new float[] {0f, 0.55f, 1f}, Shader.TileMode.CLAMP);
-            listHeadK = k;
-            listHeadAccent = listAccent;
+        npPaint.setAlpha(255);
+        // The caption and the title fade out while the keyboard is up (compact), so the prompt field can rise to the top.
+        if (cc < 0.996f) {
+            npLabel.setTypeface(listBold);
+            npLabel.setTextSize(22 * k);
+            npLabel.setLetterSpacing(0.14f);
+            npLabel.setColor(listAccent != 0
+                    ? argb(0.92f * (1 - cc), Math.min(255, ar + 70), Math.min(255, ag + 55), Math.min(255, ab + 35))
+                    : argb(0.8f * (1 - cc), 143, 245, 207));
+            npLabel.setTextAlign(Paint.Align.LEFT);
+            c.drawText(caption, left, top + 42 * k, npLabel);
+            npLabel.setLetterSpacing(0f);
+            if (listHeadGrad == null || listHeadK != k || listHeadAccent != listAccent) {
+                int c0 = listAccent != 0 ? argb(1f, Math.min(255, ar + 150), Math.min(255, ag + 150), Math.min(255, ab + 150)) : 0xFFEFFFF8;
+                int c1 = listAccent != 0 ? argb(1f, Math.min(255, ar + 90), Math.min(255, ag + 90), Math.min(255, ab + 90)) : 0xFFB8F8D6;
+                int c2 = listAccent != 0 ? listAccent : 0xFF6FEFC0;
+                listHeadGrad = new LinearGradient(left, 0, left + 620 * k, 0,
+                        new int[] {c0, c1, c2}, new float[] {0f, 0.55f, 1f}, Shader.TileMode.CLAMP);
+                listHeadK = k;
+                listHeadAccent = listAccent;
+            }
+            npPaint.setTypeface(clockFace);
+            npPaint.setTextSize(56 * k);
+            npPaint.setTextAlign(Paint.Align.LEFT);
+            npPaint.setShader(listHeadGrad);
+            npPaint.setAlpha(Math.round(255 * (1 - cc)));
+            c.drawText(title, left, top + 96 * k, npPaint);
+            npPaint.setShader(null);
+            npPaint.setAlpha(255);
         }
-        npPaint.setTypeface(clockFace);
-        npPaint.setTextSize(56 * k);
-        npPaint.setTextAlign(Paint.Align.LEFT);
-        npPaint.setShader(listHeadGrad);
-        c.drawText(title, left, top + 96 * k, npPaint);
-        npPaint.setShader(null);
 
         // The prompt field.
+        listStroke.setStyle(Paint.Style.STROKE);
+        listFill.setStyle(Paint.Style.FILL);
         float f = fieldFocused ? Math.max(0f, Math.min(1f, fieldFocus)) : 0f;
-        slabSearchField(listPoster, k, slab);
+        slabSearchField(listPoster, k, slab, cc);
         float grow = 4 * k * f;
         listPoster.inset(-grow, -grow);
         float rad = 44 * k + grow;
@@ -1163,6 +1392,41 @@ final class GlassHome {
         listStroke.setStrokeWidth((1.6f + 0.9f * f) * k);
         listStroke.setColor(f > 0.01f ? argb(0.45f + 0.5f * f, 255, 255, 255) : 0x88FFFFFF);
         c.drawRoundRect(listPoster, rad, rad, listStroke);
+
+        // The voice-search orb at the right end of the row: frosted glass, a microphone glyph, and a warm halo under focus.
+        float mf = micFocused ? Math.max(0f, Math.min(1f, micFocus)) : 0f;
+        slabSearchMic(listOrb, k, slab, cc);
+        float mgrow = 4 * k * mf;
+        listOrb.inset(-mgrow, -mgrow);
+        float orbRad = listOrb.width() / 2f, ox = listOrb.centerX(), oy = listOrb.centerY();
+        if (mf > 0.01f) {
+            listStroke.setStrokeWidth(12 * k);
+            listStroke.setColor(argb(0.16f * mf, 255, 195, 90));
+            c.drawCircle(ox, oy, orbRad + 3 * k, listStroke);
+            listStroke.setStrokeWidth(6 * k);
+            listStroke.setColor(argb(0.32f * mf, 255, 210, 120));
+            c.drawCircle(ox, oy, orbRad + 3 * k, listStroke);
+        }
+        glassFill(c, listOrb, orbRad, 0xFF0C1730, 0.56f, 1f);
+        listFill.setShader(new LinearGradient(0, listOrb.top, 0, listOrb.bottom,
+                0x7A040A16, 0x2E040A16, Shader.TileMode.CLAMP));
+        c.drawCircle(ox, oy, orbRad, listFill);
+        listFill.setShader(null);
+        listStroke.setStrokeWidth((1.6f + 0.9f * mf) * k);
+        listStroke.setColor(mf > 0.01f ? argb(0.45f + 0.5f * mf, 255, 255, 255) : 0x88FFFFFF);
+        c.drawCircle(ox, oy, orbRad, listStroke);
+        // The microphone glyph: capsule, cradle, stem and foot.
+        float gl = k * (1f + 0.05f * mf);
+        listFill.setColor(0xFFF4FFF8);
+        c.drawRoundRect(ox - 10.5f * gl, oy - 23 * gl, ox + 10.5f * gl, oy + 11 * gl, 10.5f * gl, 10.5f * gl, listFill);
+        listStroke.setStrokeCap(Paint.Cap.ROUND);
+        listStroke.setStrokeWidth(4.6f * gl);
+        listStroke.setColor(0xFFE2F8EE);
+        listOrbRing.set(ox - 19 * gl, oy - 23 * gl, ox + 19 * gl, oy + 15 * gl);
+        c.drawArc(listOrbRing, 0, 180, false, listStroke);
+        c.drawLine(ox, oy + 15 * gl, ox, oy + 23 * gl, listStroke);
+        c.drawLine(ox - 9 * gl, oy + 23 * gl, ox + 9 * gl, oy + 23 * gl, listStroke);
+        listStroke.setStrokeCap(Paint.Cap.BUTT);
 
         // The little golden magnifying glass at the left of the field (its lens centre is 60 px from the field's left).
         float cy = listPoster.centerY(), lx = listPoster.left + 60 * k, lr = 17 * k;
@@ -1204,21 +1468,24 @@ final class GlassHome {
                 listMeta.setTypeface(Typeface.DEFAULT);
                 listMeta.setTextSize(31 * k);
                 listMeta.setColor(0xCCD8EAF2);
-                c.drawText(fit(note, listMeta, slab.width() - 128 * k), left, top + 290 * k, listMeta);
+                c.drawText(fit(note, listMeta, slab.width() - 128 * k), left, top + lerp(290, 142, cc) * k, listMeta);
             }
             return;
         }
 
-        // The result cards: a single row of six, leaving the right end of the slab to the date badge; the row scrolls
-        // as the focus moves past the sixth card, and a card only draws in a visible slot.
-        float cw = SEARCH_CARD_W * k, ch = SEARCH_CARD_H * k, y = top + SEARCH_GRID_TOP * k;
-        float pitch = searchPitch(k, slab);
+        // The result cards: a single row of six (eight smaller ones while the keyboard is up), the right end of the
+        // slab left to the date badge; the row scrolls as the focus moves along, and a card only draws in a visible slot.
+        float cw = searchCardW(k, cc), ch = searchCardH(k, cc), y = top + searchGridTop(k, cc);
+        float pitch = searchPitch(k, slab, cc);
+        float baseR = lerp(18, 16, cc) * k;
+        float titleBase = lerp(27, 26, cc) * k, metaBase = lerp(51, 49, cc) * k;
         int save = c.save();
-        c.clipRect(slab.left + 24 * k, top + 214 * k, left + (SEARCH_VISIBLE - 1) * pitch + cw + 24 * k, slab.bottom + 10 * k);
+        c.clipRect(slab.left + 24 * k, top + lerp(214, 100, cc) * k,
+                left + lerp(SEARCH_VISIBLE - 1, SEARCH_COMPACT_VISIBLE - 1, cc) * pitch + cw + 24 * k, slab.bottom + 10 * k);
         listTitle.setTypeface(listBold);
-        listTitle.setTextSize(27 * k);
+        listTitle.setTextSize(lerp(27, 24, cc) * k);
         listMeta.setTypeface(Typeface.DEFAULT);
-        listMeta.setTextSize(22 * k);
+        listMeta.setTextSize(lerp(22, 19, cc) * k);
         listMeta.setColor(0xCCBFE0D6);
         listMono.setTypeface(clockFace);
         listMono.setTextSize(72 * k);
@@ -1226,7 +1493,7 @@ final class GlassHome {
         listStroke.setStyle(Paint.Style.STROKE);
         for (int i = 0; i < count && i < titles.length; i++) {
             float slot = i - scroll;
-            if (slot < -1f || slot > SEARCH_VISIBLE) continue;   // a slot further out is fully clipped anyway
+            if (slot < -1f || slot > SEARCH_COMPACT_VISIBLE) continue;   // a slot further out is fully clipped anyway
             float x = left + slot * pitch;
             float fx = i == focused ? Math.max(0f, Math.min(1f, resultFocused)) : 0f;
             listPoster.set(x, y, x + cw, y + ch);
@@ -1238,7 +1505,7 @@ final class GlassHome {
                 listRing.set(listPoster);
                 float growR = 3 * k;
                 listRing.inset(-growR, -growR);
-                float rr = 18 * k + growR;
+                float rr = baseR + growR;
                 listStroke.setStrokeWidth(12 * k);
                 listStroke.setColor(argb(0.12f * fx, 255, 195, 90));
                 c.drawRoundRect(listRing, rr, rr, listStroke);
@@ -1249,7 +1516,7 @@ final class GlassHome {
                 listStroke.setColor(argb(0.96f * fx, 255, 255, 255));
                 c.drawRoundRect(listRing, rr, rr, listStroke);
             }
-            float rr = 18 * k * (1 + 0.02f * fx);
+            float rr = baseR * (1 + 0.02f * fx);
             Bitmap b = posters != null && i < posters.length ? posters[i] : null;
             BitmapShader posterShader = art == null ? null : art.shader(b);
             if (posterShader != null) {
@@ -1275,10 +1542,10 @@ final class GlassHome {
             c.drawRoundRect(listPoster, rr, rr, listStroke);
             String t = titles[i] == null ? "" : titles[i];
             listTitle.setColor(fx > 0.01f ? 0xFFFFFFFF : 0xF2F6FAF7);
-            c.drawText(t, x, y + ch + 27 * k, listTitle);
+            c.drawText(t, x, y + ch + titleBase, listTitle);
             if (metas != null && i < metas.length && metas[i] != null && !metas[i].isEmpty()) {
                 listMeta.setColor(fx > 0.01f ? 0xE6E8FFF6 : 0xCCBFE0D6);
-                c.drawText(metas[i], x, y + ch + 51 * k, listMeta);
+                c.drawText(metas[i], x, y + ch + metaBase, listMeta);
             }
         }
         c.restoreToCount(save);

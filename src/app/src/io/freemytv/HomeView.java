@@ -46,6 +46,7 @@ import android.os.SystemClock;
 import android.os.UserHandle;
 import android.os.storage.StorageManager;
 import android.os.storage.StorageVolume;
+import android.speech.RecognizerIntent;
 import android.text.Editable;
 import android.text.InputFilter;
 import android.text.InputType;
@@ -144,7 +145,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private static int tabsGeneration = -1;
     private static final int TABS = 4, TAB_SEARCH = 3;
     private static final String[] TAB_KIND = {null, "movie", "tv", null};
-    private static final int Z_TOP = 4, Z_CARDS = 5, Z_WATCH = 6, Z_LAMPA = 7, Z_SEARCH = 13;   // 13: the next free group id (WIDGETS is 8)
+    private static final int Z_TOP = 4, Z_CARDS = 5, Z_WATCH = 6, Z_LAMPA = 7, Z_SEARCH = 13, Z_NOW = 14;   // 13, 14: the next free group ids (WIDGETS is 8)
 
     private final Activity activity;
     private final Scene scene = new Scene();
@@ -256,14 +257,21 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private int lampaIndex;              // the poster under the focus (Z_LAMPA: the slab's list)
     private final Spring[] lampaFocus = new Spring[LampaHistory.MAX];
     private final RectF lampaHitRect = new RectF();
-    // Search tab (clock look): the prompt field and TMDB results on the slab (Z_SEARCH). The prompt is typed into a
-    // transparent EditText laid over the field's line; the canvas draws the text in the line and the result cards.
+    // Search tab (clock look): the prompt field, the voice-search orb beside it and the TMDB results on the slab
+    // (Z_SEARCH: 0 = the prompt field, 1 = the voice orb, 2..n+1 = the result cards below them). The prompt is typed
+    // into a transparent EditText laid over the field's line; the canvas draws the text in the line and the cards.
     private static final int SEARCH_IDLE = 0, SEARCH_LOADING = 1, SEARCH_DONE = 2, SEARCH_EMPTY = 3, SEARCH_ERROR = 4;
     private static final int SEARCH_VISIBLE = 6;   // result cards on screen at once (the date badge takes the rest); the rest scroll in
+    private static final int SEARCH_FIELD = 0, SEARCH_MIC = 1, SEARCH_RESULT0 = 2;
+    private static final long SEARCH_SUGGEST_MS = 350;   // typing pause before the live TMDB suggestions are asked for
     private final Spring searchFocus = new Spring(0.26f, 0.85f, 0);
+    private final Spring searchMicFocus = new Spring(0.26f, 0.85f, 0);
+    private final Spring searchCompact = new Spring(0.30f, 0.85f, 0);   // 0 = resting slab, 1 = keyboard-up compact layout
     private String lastSearch = "";
+    private String searchQuery = "";        // the title the results / state below belong to
+    private String searchPending = "";      // the title of the TMDB request on its way ("" when none)
     private final RectF searchHitRect = new RectF();
-    private int searchIndex;                // Z_SEARCH: 0 = the prompt field, 1..n = the result below it
+    private int searchIndex;                // Z_SEARCH: SEARCH_FIELD, SEARCH_MIC or SEARCH_RESULT0..n+1
     private int searchState = SEARCH_IDLE;
     private String searchError = "";
     private final List<TmdbSearch.Result> searchResults = new ArrayList<>();
@@ -272,10 +280,18 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private String[] searchTitles, searchMetas;
     private final Bitmap[] searchPosters = new Bitmap[TmdbSearch.MAX];
     private float searchTextsK;
+    private boolean searchTextsSmall;
     private int searchTextsGen = -1;
     private int searchToken;                // only the latest search's answer is shown
+    private final Runnable searchSuggest = this::askSearchSuggestions;   // live suggestions once typing pauses
     private EditText searchEdit;            // transparent overlay over the slab's field: the keyboard types into it
-    private boolean searchEditing, searchSetText;
+    private boolean searchEditing, searchSetText, searchVoiceFocus;   // searchVoiceFocus: a spoken query puts the focus on its results
+    // The mini player that takes the clock's place on the Explore tab while an app plays music (Z_NOW): previous
+    // track, pause/play and next track, as round glass buttons beside the cover art.
+    private static final int NOW_PREV = GlassHome.NOW_PREV, NOW_TOGGLE = GlassHome.NOW_TOGGLE, NOW_NEXT = GlassHome.NOW_NEXT;
+    private int nowIndex = NOW_TOGGLE;
+    private final Spring[] nowFocus = {new Spring(0.26f, 0.85f, 0), new Spring(0.26f, 0.85f, 0), new Spring(0.26f, 0.85f, 0)};
+    private final RectF nowHitRect = new RectF();
     private int badgeDateKey = -1, badgeDateGen = -1;
     private String badgeDateLabel = "", badgeSubLabel = "", badgeSubKey = "";
     // Per-app wallpapers in the clock look: the focused shelf app's picture fades in behind the screen, its glass
@@ -954,6 +970,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         if (!running) return;
         running = false;
         finishSearchEditing();
+        handler.removeCallbacks(searchSuggest);
         Plex.setListener(null);
         handler.removeCallbacks(bgFollow);
         cancelReorder(true);
@@ -1301,7 +1318,11 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         boolean heroMoving = heroFocus.step(dt);
         boolean topMoving = step(topFocus, dt) | topReorderFrame, cardsMoving = step(cardFocus, dt) | step(cardOpen, dt) | cardScroll.step(dt)
                 | step(watchFocus, dt) | watchScroll.step(dt) | step(lampaFocus, dt);
-        boolean searchMoving = searchFocus.step(dt) | step(resultFocus, dt) | resultScroll.step(dt);
+        boolean searchMoving = searchFocus.step(dt) | searchMicFocus.step(dt) | step(resultFocus, dt) | resultScroll.step(dt)
+                | step(nowFocus, dt);
+        boolean compactMoving = searchCompact.step(dt);
+        if (compactMoving && searchEdit != null && searchEdit.getVisibility() == View.VISIBLE) layoutSearchEdit();
+        searchMoving |= compactMoving;
         boolean tintMoving = tintMix.step(dt);
         if (tintMoving) {
             sky.invalidate();
@@ -2416,6 +2437,11 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             bounceBars();
             if (readerOn()) announceForAccessibility(Ui.trf("Now playing: {what}", "what", now.replace(" · ", ", ")));
         }
+        // The track ended (or its app let it go) while the mini player held the focus: back to the shelf.
+        if (zone == Z_NOW && !nowShown()) {
+            zone = Z_SHELF;
+            retarget(false);
+        }
     }
 
     /**
@@ -3177,28 +3203,47 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         }
         heroChanged |= aim(watchFocus, !sheetOpen && zone == Z_WATCH ? watchIndex : -1, snap);
         heroChanged |= aim(lampaFocus, !sheetOpen && zone == Z_LAMPA ? lampaIndex : -1, snap);
-        float searchTo = !sheetOpen && zone == Z_SEARCH && searchIndex == 0 ? 1f : 0f;
+        float searchTo = !sheetOpen && zone == Z_SEARCH && searchIndex == SEARCH_FIELD ? 1f : 0f;
         if (searchFocus.target != searchTo) {
             searchFocus.target = searchTo;
             heroChanged = true;
         }
         if (snap) searchFocus.snap(searchTo);
+        float micTo = !sheetOpen && zone == Z_SEARCH && searchIndex == SEARCH_MIC ? 1f : 0f;
+        if (searchMicFocus.target != micTo) {
+            searchMicFocus.target = micTo;
+            heroChanged = true;
+        }
+        if (snap) searchMicFocus.snap(micTo);
+        float compactTo = searchEditing && !sheetOpen && zone == Z_SEARCH && tab == TAB_SEARCH ? 1f : 0f;
+        if (searchCompact.target != compactTo) {
+            searchCompact.target = compactTo;
+            heroChanged = true;
+        }
+        if (snap) searchCompact.snap(compactTo);
         for (int i = 0; i < resultFocus.length; i++) {
-            float to = !sheetOpen && zone == Z_SEARCH && searchIndex == i + 1 && i < searchResultCount() ? 1f : 0f;
+            float to = !sheetOpen && zone == Z_SEARCH && searchIndex == i + SEARCH_RESULT0 && i < searchResultCount() ? 1f : 0f;
             if (resultFocus[i].target != to) {
                 resultFocus[i].target = to;
                 heroChanged = true;
             }
             if (snap) resultFocus[i].snap(to);
         }
-        float resultScrollTo = zone == Z_SEARCH && searchIndex > 0
-                ? Math.max(0f, Math.min(searchResultCount() - SEARCH_VISIBLE, searchIndex - 1 - (SEARCH_VISIBLE - 1))) : 0f;
+        int visible = searchCompact.target > 0.5f ? GlassHome.SEARCH_COMPACT_VISIBLE : SEARCH_VISIBLE;
+        float resultScrollTo = zone == Z_SEARCH && searchIndex >= SEARCH_RESULT0
+                ? Math.max(0f, Math.min(searchResultCount() - visible, searchIndex - SEARCH_RESULT0 - (visible - 1))) : 0f;
         resultScrollTo = Math.max(0f, resultScrollTo);
         if (resultScroll.target != resultScrollTo) {
             resultScroll.target = resultScrollTo;
             heroChanged = true;
         }
         if (snap) resultScroll.snap(resultScrollTo);
+        boolean nowOn = !sheetOpen && nowShown();
+        if (zone == Z_NOW && !nowOn) {
+            zone = Z_SHELF;   // the track gone (or another look): the mini player's focus goes back to the shelf
+            heroChanged = true;
+        }
+        if (aim(nowFocus, nowOn && zone == Z_NOW ? nowIndex : -1, snap)) heroChanged = true;
         updateTint();
         updateAppBackdrop();
         // The row scrolls so the focused card is at most the third one on screen.
@@ -3669,12 +3714,16 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             hit = searchAt(x, y);
         }
         if (hit < 0) {
+            z = Z_NOW;
+            hit = nowAt(x, y);
+        }
+        if (hit < 0) {
             z = Z_SHELF;
             hit = tileAt(x, y);
         }
         if (!entered(z, hit)) return;
         int now = zone == Z_TOP ? topIndex : zone == Z_CARDS ? cardIndex : zone == Z_WATCH ? watchIndex
-                : zone == Z_LAMPA ? lampaIndex : zone == Z_SEARCH ? searchIndex : shelfIndex;
+                : zone == Z_LAMPA ? lampaIndex : zone == Z_SEARCH ? searchIndex : zone == Z_NOW ? nowIndex : shelfIndex;
         if (zone == z && now == hit) return;
         zone = z;
         if (searchEditing && !(z == Z_SEARCH && hit == 0)) finishSearchEditing();
@@ -3689,6 +3738,8 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             lampaIndex = hit;
         } else if (z == Z_SEARCH) {
             searchIndex = hit;
+        } else if (z == Z_NOW) {
+            nowIndex = hit;
         } else {
             shelfIndex = hit;
         }
@@ -3811,6 +3862,14 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         if (hit >= 0) {
             zone = Z_SEARCH;
             searchIndex = hit;
+            retarget(false);
+            activate();
+            return;
+        }
+        hit = nowAt(x, y);
+        if (hit >= 0) {
+            zone = Z_NOW;
+            nowIndex = hit;
             retarget(false);
             activate();
             return;
@@ -4033,12 +4092,15 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             closeDrawer();
             retarget(false);
         } else if (zone == Z_SEARCH) {
-            if (searchIndex > 0) {   // from a result back to the prompt
-                searchIndex = 0;
+            if (searchIndex >= SEARCH_MIC) {   // from the voice orb or a result back to the prompt
+                searchIndex = SEARCH_FIELD;
                 retarget(false);
             } else if (searchState != SEARCH_IDLE || !searchResults.isEmpty()) {
                 // Close the results (and stop a search still on its way); the typed title stays in the field.
+                handler.removeCallbacks(searchSuggest);
                 searchToken++;
+                searchQuery = "";
+                searchPending = "";
                 searchState = SEARCH_IDLE;
                 searchError = "";
                 searchResults.clear();
@@ -4266,9 +4328,21 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         } else if (zone == Z_LAMPA) {
             openLampaCard(lampaIndex);
             return;
+        } else if (zone == Z_NOW) {
+            // Mini player buttons: previous, pause or play, next. The track is another app's session.
+            if (nowIndex == NOW_PREV) playing.skip(false);
+            else if (nowIndex == NOW_NEXT) playing.skip(true);
+            else playing.toggle();
+            click.open();
+            heroDirty = true;
+            if (running) heroLayer.invalidate();
+            wake();
+            return;
         } else if (zone == Z_SEARCH) {
-            if (searchIndex > 0) {
-                openSearchResult(searchIndex - 1);
+            if (searchIndex >= SEARCH_RESULT0) {
+                openSearchResult(searchIndex - SEARCH_RESULT0);
+            } else if (searchIndex == SEARCH_MIC) {
+                startVoiceSearch();
             } else if (searchEditing) {
                 if (!lastSearch.trim().isEmpty()) submitSearch(lastSearch);   // OK again: search what was typed
             } else {
@@ -5001,10 +5075,12 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             return;
         }
         for (int i = picksMode() ? 0 : TABS; i < TABS + lightButtons.size(); i++) out.add(a11yId(Z_TOP, i));
+        if (clockMode() && tab == 0 && playing.text != null) for (int i = 0; i < GlassHome.NOW_BUTTONS; i++) out.add(a11yId(Z_NOW, i));
         if (clockMode() && tab != 0) for (int i = 0; i < lampaSlots(); i++) out.add(a11yId(Z_LAMPA, i));
         if (clockMode() && tab == TAB_SEARCH) {
-            out.add(a11yId(Z_SEARCH, 0));
-            for (int i = 0; i < searchResultCount(); i++) out.add(a11yId(Z_SEARCH, i + 1));
+            out.add(a11yId(Z_SEARCH, SEARCH_FIELD));
+            out.add(a11yId(Z_SEARCH, SEARCH_MIC));
+            for (int i = 0; i < searchResultCount(); i++) out.add(a11yId(Z_SEARCH, i + SEARCH_RESULT0));
         }
         for (int i = 0; i < Math.min(Recs.MAX_CARDS, cards.size()); i++) out.add(a11yId(Z_CARDS, i));
         if (continueMode()) for (int i = 0; i < watching.size(); i++) out.add(a11yId(Z_WATCH, i));
@@ -5035,10 +5111,16 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                 }
                 if (i >= TABS) return label(lightButtons, i - TABS);
                 return Ui.trf("{name}, tab {i} of {n}", "name", tabs()[i], "i", i + 1, "n", TABS);
+            case Z_NOW:
+                if (i == NOW_PREV) return Ui.tr("Previous track");
+                if (i == NOW_TOGGLE) return playing.trackPlaying ? Ui.tr("Pause") : Ui.tr("Play");
+                if (i == NOW_NEXT) return Ui.tr("Next track");
+                return "";
             case Z_SEARCH:
-                if (i == 0) return Ui.tr("Search") + ": " + (lastSearch.isEmpty() ? Ui.tr("Movie or series title…") : lastSearch);
-                if (i - 1 >= searchResultCount()) return "";
-                TmdbSearch.Result sr = searchResults.get(i - 1);
+                if (i == SEARCH_FIELD) return Ui.tr("Search") + ": " + (lastSearch.isEmpty() ? Ui.tr("Movie or series title…") : lastSearch);
+                if (i == SEARCH_MIC) return Ui.tr("Search");
+                if (i < SEARCH_RESULT0 || i - SEARCH_RESULT0 >= searchResultCount()) return "";
+                TmdbSearch.Result sr = searchResults.get(i - SEARCH_RESULT0);
                 return sr.title + (sr.meta != null && !sr.meta.isEmpty() ? ", " + sr.meta : "") + ". Lampa";
             case Z_CARDS: return i < cards.size() ? pickText(cards.get(i)) : "";
             case Z_LAMPA: {
@@ -5102,13 +5184,21 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                 a11yRect.set(topRects[i]);
                 dy = (i < TABS ? heroLayer : status).getTranslationY();
                 break;
+            case Z_NOW:
+                if (!clockMode() || tab != 0 || playing.text == null || i >= GlassHome.NOW_BUTTONS) return false;
+                GlassHome.slabNowButtonRect(a11yRect, k, glass.slabRect(k), i);
+                dy = heroLayer.getTranslationY();
+                break;
             case Z_SEARCH:
                 if (!clockMode() || tab != TAB_SEARCH) return false;
-                if (i == 0) {
-                    GlassHome.slabSearchField(a11yRect, k, glass.slabRect(k));
+                if (i == SEARCH_FIELD) {
+                    GlassHome.slabSearchField(a11yRect, k, glass.slabRect(k), searchCompact.value);
+                } else if (i == SEARCH_MIC) {
+                    GlassHome.slabSearchMic(a11yRect, k, glass.slabRect(k), searchCompact.value);
                 } else {
-                    if (i - 1 >= searchResultCount()) return false;
-                    GlassHome.slabSearchResultRect(a11yRect, k, glass.slabRect(k), i - 1, resultScroll.value);
+                    if (i < SEARCH_RESULT0 || i - SEARCH_RESULT0 >= searchResultCount()) return false;
+                    GlassHome.slabSearchResultRect(a11yRect, k, glass.slabRect(k), i - SEARCH_RESULT0, resultScroll.value,
+                            searchCompact.value);
                 }
                 dy = heroLayer.getTranslationY();
                 break;
@@ -5185,7 +5275,8 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             case Z_TOP: return a11yId(Z_TOP, topIndex);
             case Z_CARDS: return cardIndex < cards.size() ? a11yId(Z_CARDS, cardIndex) : -1;
             case Z_LAMPA: return lampaIndex < lampaSlots() ? a11yId(Z_LAMPA, lampaIndex) : -1;
-            case Z_SEARCH: return clockMode() && tab == TAB_SEARCH && searchIndex >= 0 && searchIndex <= searchResultCount()
+            case Z_NOW: return nowShown() && nowIndex >= 0 && nowIndex < GlassHome.NOW_BUTTONS ? a11yId(Z_NOW, nowIndex) : -1;
+            case Z_SEARCH: return clockMode() && tab == TAB_SEARCH && searchIndex >= 0 && searchIndex <= searchResultCount() + 1
                     ? a11yId(Z_SEARCH, searchIndex) : -1;
             case Z_WATCH: return watchIndex < watching.size() ? a11yId(Z_WATCH, watchIndex) : -1;
             case Z_SHELF: return shelf.isEmpty() ? -1 : a11yId(Z_SHELF, shelfIndex);
@@ -5264,8 +5355,13 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                 topIndex = i;
                 if (i < TABS) selectTab(i);
                 break;
+            case Z_NOW:
+                if (!nowShown() || i >= GlassHome.NOW_BUTTONS) return;
+                if (drawerOpen) closeDrawer();
+                nowIndex = i;
+                break;
             case Z_SEARCH:
-                if (!clockMode() || tab != TAB_SEARCH || i > searchResultCount()) return;
+                if (!clockMode() || tab != TAB_SEARCH || i > searchResultCount() + 1) return;
                 if (drawerOpen) closeDrawer();
                 if (searchEditing) finishSearchEditing();
                 searchIndex = i;
@@ -5464,6 +5560,11 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         return !picksMode() && !continueMode();
     }
 
+    /** The mini player is on the clock slab: the Explore tab in the clock look while an app plays music. */
+    private boolean nowShown() {
+        return clockMode() && tab == 0 && playing.text != null;
+    }
+
     /** The small clock at the top right: only where the big clock isn't (Top of the screen on Clock already reads the time there). */
     private boolean smallClockShowing() {
         return Prefs.cornerClock() && !clockMode();
@@ -5540,7 +5641,8 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         if (!clockMode() && zone == Z_TOP && topIndex == TAB_SEARCH) topIndex = tab;
         boolean lost = zone == Z_WATCH && list.isEmpty() || !picksMode() && !clockMode() && (zone == Z_CARDS || zone == Z_TOP && topIndex < TABS)
                 || zone == Z_LAMPA && (!clockMode() || tab == 0 || tab == TAB_SEARCH || lampaSlots() == 0)
-                || zone == Z_SEARCH && (!clockMode() || tab != TAB_SEARCH);
+                || zone == Z_SEARCH && (!clockMode() || tab != TAB_SEARCH)
+                || zone == Z_NOW && (!clockMode() || tab != 0 || playing.text == null);
         if (lost && zone == Z_SEARCH) finishSearchEditing();
         if (modeChanged || lost) zone = Z_SHELF;
         if (modeChanged) {
@@ -6031,17 +6133,33 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         return -1;
     }
 
-    /** The prompt field or a result card on the Search tab under a point (the field has a little slack), or -1. */
+    /** The prompt field, the voice orb or a result card on the Search tab under a point (each has a little slack), or -1. */
     private int searchAt(float x, float y) {
         if (!clockMode() || tab != TAB_SEARCH) return -1;
         RectF slab = glass.slabRect(k);
-        GlassHome.slabSearchField(searchHitRect, k, slab);
+        float cc = searchCompact.value;
+        GlassHome.slabSearchMic(searchHitRect, k, slab, cc);
+        searchHitRect.inset(-10 * k, -10 * k);
+        if (searchHitRect.contains(x, y)) return SEARCH_MIC;
+        GlassHome.slabSearchField(searchHitRect, k, slab, cc);
         searchHitRect.inset(-12 * k, -12 * k);
-        if (searchHitRect.contains(x, y)) return 0;
+        if (searchHitRect.contains(x, y)) return SEARCH_FIELD;
         int n = searchResultCount();
         for (int i = 0; i < n; i++) {
-            GlassHome.slabSearchResultRect(searchHitRect, k, slab, i, resultScroll.value);
-            if (searchHitRect.contains(x, y)) return i + 1;
+            GlassHome.slabSearchResultRect(searchHitRect, k, slab, i, resultScroll.value, cc);
+            if (searchHitRect.contains(x, y)) return i + SEARCH_RESULT0;
+        }
+        return -1;
+    }
+
+    /** Mini-player button (previous, pause/play, next) under a point while the mini player shows, or -1. */
+    private int nowAt(float x, float y) {
+        if (!nowShown()) return -1;
+        RectF slab = glass.slabRect(k);
+        for (int i = 0; i < GlassHome.NOW_BUTTONS; i++) {
+            GlassHome.slabNowButtonRect(nowHitRect, k, slab, i);
+            nowHitRect.inset(-8 * k, -8 * k);
+            if (nowHitRect.contains(x, y)) return i;
         }
         return -1;
     }
@@ -6082,6 +6200,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                 heroDirty = true;
                 if (running) heroLayer.invalidate();
                 wake();
+                scheduleSearchSuggestions();
             }
         });
         f.setOnEditorActionListener((v, actionId, event) -> {
@@ -6102,7 +6221,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private void layoutSearchEdit() {
         EditText f = searchEdit;
         if (f == null || k <= 0) return;
-        GlassHome.slabSearchField(searchHitRect, k, glass.slabRect(k));
+        GlassHome.slabSearchField(searchHitRect, k, glass.slabRect(k), searchCompact.value);
         int left = Math.round(searchHitRect.left + burnX), top = Math.round(searchHitRect.top + burnY);
         int width = Math.max(1, Math.round(searchHitRect.width())), height = Math.max(1, Math.round(searchHitRect.height()));
         ViewGroup.LayoutParams raw = f.getLayoutParams();
@@ -6130,11 +6249,12 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         ensureSearchEdit();
         EditText f = searchEdit;
         if (f == null) return;
-        if (searchIndex != 0) {
-            searchIndex = 0;
+        if (searchIndex != SEARCH_FIELD) {
+            searchIndex = SEARCH_FIELD;
             retarget(false);
         }
         searchEditing = true;
+        searchCompact.target = 1f;   // lift the prompt to the top and shrink the cards above the keyboard
         searchSetText = true;
         f.setText(lastSearch);
         f.setSelection(f.getText().length());
@@ -6164,6 +6284,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private void finishSearchEditing() {
         boolean was = searchEditing;
         searchEditing = false;
+        searchCompact.target = 0f;   // back down to the resting slab (the caption and title fade back in)
         EditText f = searchEdit;
         if (f != null) {
             try {
@@ -6180,30 +6301,145 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         }
     }
 
-    /** Searches TMDB for the typed title; the results (or a loading note) show on the slab in this app. */
-    private void submitSearch(String raw) {
-        String q = raw == null ? "" : raw.trim();
-        if (q.isEmpty()) return;
-        lastSearch = q;
+    /** The voice-search orb: hands over to HomeActivity to open the TV's speech input (the Google TV voice overlay). */
+    private void startVoiceSearch() {
+        if (!clockMode() || tab != TAB_SEARCH) return;
+        handler.removeCallbacks(searchSuggest);
         finishSearchEditing();
-        searchIndex = 0;
-        searchState = SEARCH_LOADING;
-        searchError = "";
-        searchResults.clear();
-        searchTitles = null;
-        searchMetas = null;
-        resultScroll.snap(0);
-        final int token = ++searchToken;
-        click.open();
+        searchIndex = SEARCH_MIC;
         retarget(false);
         heroDirty = true;
         if (running) heroLayer.invalidate();
         wake();
+        if (activity instanceof HomeActivity) ((HomeActivity) activity).startVoice();
+    }
+
+    /**
+     * The TV's speech input came back (HomeActivity.onActivityResult): the first recognized line becomes the Search
+     * query and its results show on the slab straight away. Cancelled (or nothing heard): the Search tab stays as it was.
+     */
+    void onVoiceResult(int resultCode, Intent data) {
+        ArrayList<String> list = data == null ? null : data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+        String text = "";
+        if (resultCode == Activity.RESULT_OK && list != null) {
+            for (String s : list) {
+                if (s != null && !s.trim().isEmpty()) {
+                    text = s.trim();
+                    break;
+                }
+            }
+        }
+        wake();
+        if (text.isEmpty() || !clockMode()) {
+            heroDirty = true;
+            if (running) heroLayer.invalidate();
+            return;
+        }
+        if (tab != TAB_SEARCH) selectTab(TAB_SEARCH);
+        zone = Z_SEARCH;
+        searchIndex = SEARCH_FIELD;
+        lastSearch = text;
+        searchVoiceFocus = true;   // its results take the focus at once, so OK on the remote opens the first one
+        submitSearch(text);
+    }
+
+    /**
+     * Searching TMDB for a title (typed and Enter pressed, or spoken): the results (or a loading note) show on the
+     * slab in this app. A title already searched (live suggestions while typing, or this very search) is not asked
+     * for again; one still on its way is awaited.
+     */
+    private void submitSearch(String raw) {
+        String q = raw == null ? "" : raw.trim();
+        if (q.isEmpty()) return;
+        handler.removeCallbacks(searchSuggest);
+        lastSearch = q;
+        finishSearchEditing();
+        searchIndex = SEARCH_FIELD;
+        click.open();
+        boolean await = q.equals(searchPending);   // live suggestions for this very title are on their way
+        boolean reuse = !await && q.equals(searchQuery) && (searchState == SEARCH_DONE || searchState == SEARCH_EMPTY
+                || searchState == SEARCH_ERROR);
+        if (!reuse) {
+            searchState = SEARCH_LOADING;
+            searchError = "";
+            searchResults.clear();
+            searchTitles = null;
+            searchMetas = null;
+            resultScroll.snap(0);
+            if (!await) startSearchRequest(q);
+        }
+        boolean voiceDone = searchVoiceFocus && reuse && searchResultCount() > 0;
+        if (voiceDone) {
+            searchIndex = SEARCH_RESULT0;   // a spoken title already searched: its first result takes the focus
+            searchVoiceFocus = false;
+        }
+        retarget(false);
+        heroDirty = true;
+        if (running) heroLayer.invalidate();
+        wake();
+    }
+
+    /**
+     * Types on: once the typing pauses a moment, asks TMDB for suggestions for what is typed so far. The previous
+     * suggestions stay drawn until the new ones land (no flash of a loading note); clearing the field drops them
+     * back to the resting prompt.
+     */
+    private void scheduleSearchSuggestions() {
+        handler.removeCallbacks(searchSuggest);
+        if (!searchEditing) return;
+        String q = lastSearch == null ? "" : lastSearch.trim();
+        if (q.isEmpty()) {
+            if (searchState != SEARCH_IDLE || !searchResults.isEmpty() || !searchQuery.isEmpty() || !searchPending.isEmpty()) {
+                searchToken++;   // a search still on its way is dropped too
+                searchQuery = "";
+                searchPending = "";
+                searchState = SEARCH_IDLE;
+                searchError = "";
+                searchResults.clear();
+                searchTitles = null;
+                searchMetas = null;
+                resultScroll.snap(0);
+                retarget(false);
+                heroDirty = true;
+                if (running) heroLayer.invalidate();
+            }
+            return;
+        }
+        if (q.equals(searchPending) || (q.equals(searchQuery) && searchState != SEARCH_IDLE)) return;
+        handler.postDelayed(searchSuggest, SEARCH_SUGGEST_MS);
+    }
+
+    private void askSearchSuggestions() {
+        if (!searchEditing) return;
+        String q = lastSearch == null ? "" : lastSearch.trim();
+        if (q.isEmpty()) return;
+        if (q.equals(searchPending) || (q.equals(searchQuery) && searchState != SEARCH_IDLE)) return;
+        if (searchState == SEARCH_DONE) {
+            // Keep the previous suggestions on the slab until the new ones arrive; they stay from the first slot.
+            resultScroll.target = 0f;
+        } else {
+            searchState = SEARCH_LOADING;
+            searchError = "";
+            searchResults.clear();
+            searchTitles = null;
+            searchMetas = null;
+        }
+        startSearchRequest(q);
+        heroDirty = true;
+        if (running) heroLayer.invalidate();
+    }
+
+    /** Asks TMDB for `q`; the newest request wins and only its answer is shown (`searchPending` names it). */
+    private void startSearchRequest(String q) {
+        searchPending = q;
+        final int token = ++searchToken;
         TmdbSearch.search(q, Ui.locale().toString().replace('_', '-'), (list, error) -> onSearchDone(token, list, error));
     }
 
     private void onSearchDone(int token, List<TmdbSearch.Result> list, String error) {
         if (token != searchToken) return;
+        searchQuery = searchPending;
+        searchPending = "";
         searchResults.clear();
         if (error != null || list == null) {
             searchState = SEARCH_ERROR;
@@ -6215,15 +6451,22 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         }
         searchTitles = null;
         searchMetas = null;
-        boolean onSearch = zone == Z_SEARCH;
-        searchIndex = 0;
-        resultScroll.snap(0);
+        boolean voice = searchVoiceFocus;
+        searchVoiceFocus = false;
+        if (searchIndex >= SEARCH_RESULT0 && searchIndex - SEARCH_RESULT0 >= searchResultCount()) searchIndex = SEARCH_FIELD;
+        if (voice && zone == Z_SEARCH && tab == TAB_SEARCH && searchResultCount() > 0) {
+            searchIndex = SEARCH_RESULT0;   // a spoken title: the first result takes the focus
+            resultScroll.snap(0);
+            spoken.focusMoved();
+        } else if (searchIndex < SEARCH_RESULT0) {
+            resultScroll.snap(0);
+        }
         retarget(false);
         heroDirty = true;
         if (running) {
             heroLayer.invalidate();
             wake();
-            if (onSearch && tab == TAB_SEARCH) spoken.readAgain();
+            if (zone == Z_SEARCH && tab == TAB_SEARCH) spoken.readAgain();
         }
     }
 
@@ -6233,18 +6476,19 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     }
 
     /** Each result's title and year · rating, cut to its card's width once per answer. */
-    private void prepareSearchTexts() {
+    private void prepareSearchTexts(boolean small) {
         int n = searchResultCount();
         if (searchTitles == null || searchTitles.length != n) {
             searchTitles = new String[n];
             searchMetas = new String[n];
         }
+        // Keyboard up (compact): the cards are smaller (eight across, 136 px wide, 24/19 px text); at rest 158 px, 27/22.
         TextPaint tp = new TextPaint(TextPaint.ANTI_ALIAS_FLAG), mp = new TextPaint(TextPaint.ANTI_ALIAS_FLAG);
         tp.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
-        tp.setTextSize(27 * k);
+        tp.setTextSize((small ? 24 : 27) * k);
         mp.setTypeface(Typeface.DEFAULT);
-        mp.setTextSize(22 * k);
-        float width = (GlassHome.SEARCH_CARD_W - 4) * k;
+        mp.setTextSize((small ? 19 : 22) * k);
+        float width = ((small ? GlassHome.SEARCH_COMPACT_CARD_W : GlassHome.SEARCH_CARD_W) - 4) * k;
         for (int i = 0; i < n; i++) {
             TmdbSearch.Result r = searchResults.get(i);
             searchTitles[i] = TextUtils.ellipsize(r.title, tp, width, TextUtils.TruncateAt.END).toString();
@@ -6253,6 +6497,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         }
         searchTextsK = k;
         searchTextsGen = Ui.generation;
+        searchTextsSmall = small;
     }
 
     /** The quiet line under the prompt field: the prompt, Searching…, nothing found, or the error. */
@@ -6621,29 +6866,37 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         glass.drawSlab(c, k, slab, (appClock || spaceTab) ? clockTheme : GlassHome.EMERALD);
         glass.setListAccent(spaceTab ? clockTheme.glow : 0);
         if (tab == 0) {
-            // While an app plays music, the slab shows the track instead of the clock.
+            // While an app plays music, the mini player takes the clock's place on the slab: cover art, the track and
+            // its artist, a progress line and the previous / pause-play / next buttons.
             if (playing.text != null) {
-                glass.drawNowPlaying(c, k, slab, playing.trackTitle, playing.trackArtist, playing.trackApp, SystemClock.uptimeMillis() / 1000f);
+                glass.drawNowPlaying(c, k, slab, playing.trackTitle, playing.trackArtist, playing.trackApp,
+                        SystemClock.uptimeMillis() / 1000f, playing.artwork, playing.trackPlaying,
+                        playing.positionMs(), playing.durationMs, zone == Z_NOW ? nowIndex : -1, nowFocus);
             } else {
                 glass.drawDigits(c, k, slab, clockText, clockTheme);
             }
         } else if (tab == TAB_SEARCH) {
-            // Search: the prompt field and the TMDB results under it on the slab. Typing goes into the transparent
-            // overlay EditText; the canvas draws the title in the field's line and the posters below it.
+            // Search: the prompt field, the voice orb and the TMDB results under them on the slab. Typing goes into
+            // the transparent overlay EditText; the canvas draws the title in the field's line and the cards below.
+            float cc = Ui.clamp(searchCompact.value);
+            boolean small = cc > 0.001f;
             int count = searchResultCount();
             if (count > 0) {
-                if (searchTitles == null || searchTitles.length != count || searchTextsK != k || searchTextsGen != Ui.generation) {
-                    prepareSearchTexts();
+                if (searchTitles == null || searchTitles.length != count || searchTextsK != k || searchTextsGen != Ui.generation
+                        || searchTextsSmall != small) {
+                    prepareSearchTexts(small);
                 }
                 for (int i = 0; i < count; i++) {
                     TmdbSearch.Result r = searchResults.get(i);
                     searchPosters[i] = posterArt.get(r.poster, r.posterKey);
                 }
             }
-            int focusedResult = zone == Z_SEARCH && searchIndex > 0 && searchIndex - 1 < count ? searchIndex - 1 : -1;
+            int focusedResult = zone == Z_SEARCH && searchIndex >= SEARCH_RESULT0 && searchIndex - SEARCH_RESULT0 < count
+                    ? searchIndex - SEARCH_RESULT0 : -1;
             glass.drawSearchPanel(c, k, slab, names[tab], Ui.tr("TMDB"), lastSearch, Ui.tr("Movie or series title…"),
-                    searchNote(), zone == Z_SEARCH && searchIndex == 0, searchFocus.value, searchTitles, searchMetas,
-                    searchPosters, posterArt, count, focusedResult,
+                    searchNote(), zone == Z_SEARCH && searchIndex == SEARCH_FIELD, searchFocus.value,
+                    zone == Z_SEARCH && searchIndex == SEARCH_MIC, searchMicFocus.value, cc,
+                    searchTitles, searchMetas, searchPosters, posterArt, count, focusedResult,
                     focusedResult >= 0 ? resultFocus[focusedResult].value : 0f, resultScroll.value);
         } else {
             // Movies and Shows: recently watched in Lampa (read from the history channel Lampa publishes on the TV).
@@ -6905,7 +7158,10 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                     // search prompt on the Search tab, else to the tabs that switch the slab; Continue Watching: to
                     // what you were watching; otherwise to the corner buttons.
                     if (clockMode()) {
-                        if (tab == TAB_SEARCH) {
+                        if (tab == 0 && playing.text != null) {
+                            zone = Z_NOW;           // the mini player on the clock slab: previous, pause/play, next
+                            nowIndex = NOW_TOGGLE;
+                        } else if (tab == TAB_SEARCH) {
                             zone = Z_SEARCH;
                             searchIndex = 0;
                         } else if (tab != 0 && lampaSlots() > 0) {
@@ -6982,28 +7238,47 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                 }
                 break;
             case Z_SEARCH: {
-                // The prompt field and the result cards under it: left/right along the results, up to the Search tab,
-                // down from the field to the first result (or the shelf), down from the results to the shelf.
+                // The prompt field, the voice orb and the result cards under them: left/right through field, orb and
+                // results; up from the results to the field, up from the field or orb to the Search tab; down from
+                // the field or orb to the first result (or the shelf), down from the results to the shelf.
                 if (searchEditing) finishSearchEditing();
                 int results = searchResultCount();
+                int last = SEARCH_RESULT0 + results - 1;   // field 0, orb 1, result cards 2..n+1
                 if (dx != 0) {
-                    if (results == 0 || searchIndex == 0 && dx < 0) return true;
-                    int next = Math.max(0, Math.min(results, searchIndex + dx));
-                    if (next == searchIndex) return true;
-                    searchIndex = next;
+                    if (dx < 0) {
+                        if (searchIndex == SEARCH_FIELD) return true;
+                        searchIndex = searchIndex == SEARCH_RESULT0 ? SEARCH_MIC : searchIndex - 1;
+                    } else {
+                        if (searchIndex >= last) return true;
+                        searchIndex++;
+                    }
                 } else if (dy < 0) {
-                    if (searchIndex > 0) {
-                        searchIndex = 0;
+                    if (searchIndex >= SEARCH_RESULT0) {
+                        searchIndex = SEARCH_FIELD;
                     } else {
                         zone = Z_TOP;
                         topIndex = tab;
                     }
                 } else {
-                    if (searchIndex == 0 && results > 0) {
-                        searchIndex = 1;
+                    if (searchIndex < SEARCH_RESULT0 && results > 0) {
+                        searchIndex = SEARCH_RESULT0;
                     } else {
                         zone = Z_SHELF;
                     }
+                }
+                break;
+            }
+            case Z_NOW: {
+                // The mini player's buttons: left/right between previous, pause/play and next; down to the shelf, up to the tabs.
+                if (dx != 0) {
+                    int next = Math.max(NOW_PREV, Math.min(NOW_NEXT, nowIndex + dx));
+                    if (next == nowIndex) return true;
+                    nowIndex = next;
+                } else if (dy < 0) {
+                    zone = Z_TOP;
+                    topIndex = tab;
+                } else {
+                    zone = Z_SHELF;
                 }
                 break;
             }

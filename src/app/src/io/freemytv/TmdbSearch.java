@@ -25,6 +25,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
 
 /**
@@ -80,11 +81,15 @@ final class TmdbSearch {
     private TmdbSearch() {
     }
 
+    /** The newest search asked for: live suggestions superseded by the next query's are dropped before they run. */
+    private static final AtomicLong SEQ = new AtomicLong();
+
     /** Searches TMDB for `query` in `language` ("ru-RU"); the callback runs on the main thread. */
     static void search(String query, String language, Callback cb) {
         final String q = query == null ? "" : query.trim();
         final String lang = language == null || language.isEmpty() ? "en-US" : language;
         final String cacheKey = lang + "|" + q.toLowerCase(Locale.ROOT);
+        final long seq = SEQ.incrementAndGet();
         final List<Result> hit;
         synchronized (cache) {
             hit = q.isEmpty() ? null : cache.get(cacheKey);
@@ -94,6 +99,7 @@ final class TmdbSearch {
             return;
         }
         IO.execute(() -> {
+            if (seq != SEQ.get()) return;   // a newer search was asked for: this one is already stale
             List<Result> list = null;
             String error = null;
             if (!q.isEmpty()) {
@@ -116,6 +122,7 @@ final class TmdbSearch {
                 res = list;
             }
             final String err = error;
+            if (seq != SEQ.get()) return;   // superseded while fetching: its answer isn't wanted any more
             MAIN.post(() -> cb.done(res, err));
         });
     }

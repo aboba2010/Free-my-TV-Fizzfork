@@ -3,9 +3,11 @@ package io.freemytv;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.RectF;
+import android.media.AudioManager;
 import android.media.MediaDescription;
 import android.media.MediaMetadata;
 import android.media.session.MediaController;
@@ -16,6 +18,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.service.notification.NotificationListenerService;
 import android.text.TextUtils;
+import android.view.KeyEvent;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -24,10 +27,13 @@ import java.util.Map;
 import java.util.Objects;
 
 /**
- * What any app is playing (title, artist or channel, the app), from the media session each app publishes for the remote's
- * play/pause and the Assistant: one way for music, videos, radio and live streams alike. Reading the sessions needs this
- * notification listener allowed (HomeMode does it while Home Settings' Now Playing widget is on); it never reads a
- * notification and asks the system to unbind it at once, so no process stays up for it.
+ * What any app is playing (title, artist or channel, the app, cover art), from the media session each app publishes for
+ * the remote's play/pause and the Assistant: one way for music, videos, radio and live streams alike. Reading the
+ * sessions needs this notification listener allowed (HomeMode does it while Home Settings' Now Playing widget is on); it
+ * never reads a notification and asks the system to unbind it at once, so no process stays up for it.
+ *
+ * The home screen's mini player (the clock slab's now-playing face, GlassHome.drawNowPlaying) also drives the playing
+ * session through its own transport controls: pause/resume and next/previous track.
  */
 public class NowPlaying extends NotificationListenerService {
 
@@ -69,7 +75,11 @@ public class NowPlaying extends NotificationListenerService {
 
     private static boolean asked;
 
-    /** A screen's watch: start() when it shows, stop() when it's hidden. text is null while nothing plays. */
+    /**
+     * A screen's watch: start() when it shows, stop() when it's hidden. text is null while nothing plays. A track
+     * paused from the mini player stays on the slab (text and the rest still there, `trackPlaying` false), so the same
+     * buttons can resume it; it goes away when its app drops it (session gone, another track, or another app plays).
+     */
     static final class Watch implements MediaSessionManager.OnActiveSessionsChangedListener {
         private final Context context;
         private final Runnable changed;
@@ -85,8 +95,17 @@ public class NowPlaying extends NotificationListenerService {
         volatile String text;
         /** The title alone (the app's package when it gives none): the line's other parts can change every second. */
         volatile String title;
-        /** The parts of what plays, for the clock slab's now-playing face: track title, artist (subtitle) and app name. */
+        /** The parts of what plays, for the clock slab's mini player: track title, artist (subtitle) and app name. */
         volatile String trackTitle, trackArtist, trackApp;
+        /** The track's cover art from the session's metadata (null when the app gives none: the slab draws a tile). */
+        volatile Bitmap artwork;
+        /** True while the track is actually playing (false while paused from the mini player, or buffering stalled). */
+        volatile boolean trackPlaying;
+        /** The app's PlaybackState actions and the track's length (ms; 0 when it gives none). */
+        volatile long actions;
+        volatile long durationMs;
+        private MediaController current;   // the session whose track is on the slab
+        private String keptKey;            // "package|title" of a track paused from the mini player: kept on the slab
 
         Watch(Context c, Runnable changed) {
             context = c;
@@ -130,31 +149,92 @@ public class NowPlaying extends NotificationListenerService {
         }
 
         private void update() {
-            String now = null, nowTitle = null, nowArtist = null, nowApp = null;
+            MediaController chosen = null;
+            boolean activeNow = false;
             for (MediaController mc : controllers) {   // most recent first
                 PlaybackState s = mc.getPlaybackState();
                 int state = s == null ? PlaybackState.STATE_NONE : s.getState();
                 // A stream that buffers is still playing: the line doesn't blink back to the prices.
                 if (state == PlaybackState.STATE_PLAYING || state == PlaybackState.STATE_BUFFERING
                         || state == PlaybackState.STATE_CONNECTING) {
-                    now = describe(mc);
-                    MediaMetadata m = mc.getMetadata();
-                    MediaDescription d = m == null ? null : m.getDescription();
-                    CharSequence t = d == null ? null : d.getTitle();
-                    CharSequence sub = d == null ? null : d.getSubtitle();
-                    nowTitle = now == null ? null : TextUtils.isEmpty(t) ? mc.getPackageName() : t.toString().trim();
-                    nowArtist = TextUtils.isEmpty(sub) ? null : sub.toString().trim();
-                    nowApp = now == null ? null : appName(mc.getPackageName());
+                    chosen = mc;
+                    activeNow = true;
                     break;
                 }
             }
-            if (Objects.equals(now, text)) return;
+            if (chosen == null && keptKey != null) {
+                // A track paused from the mini player stays on the slab so the play button there brings it back.
+                for (MediaController mc : controllers) {
+                    PlaybackState s = mc.getPlaybackState();
+                    MediaMetadata m = mc.getMetadata();
+                    if (s == null || s.getState() != PlaybackState.STATE_PAUSED || m == null) continue;
+                    if (keptKey.equals(mc.getPackageName() + "|" + titleOf(mc, m))) {
+                        chosen = mc;
+                        break;
+                    }
+                }
+                if (chosen == null) keptKey = null;
+            }
+            String now = null, nowTitle = null, nowArtist = null, nowApp = null;
+            Bitmap art = null;
+            long acts = 0;
+            long dur = 0;
+            if (chosen != null) {
+                now = describe(chosen);
+                if (now == null) {
+                    chosen = null;
+                    activeNow = false;
+                } else {
+                    MediaMetadata m = chosen.getMetadata();
+                    PlaybackState s = chosen.getPlaybackState();
+                    nowTitle = titleOf(chosen, m);
+                    nowArtist = artistOf(m);
+                    nowApp = appName(chosen.getPackageName());
+                    art = artworkOf(m);
+                    acts = s == null ? 0 : s.getActions();
+                    dur = m == null ? 0 : Math.max(0, m.getLong(MediaMetadata.METADATA_KEY_DURATION));
+                }
+            }
+            current = chosen;
+            boolean same = Objects.equals(now, text) && activeNow == trackPlaying && acts == actions && dur == durationMs
+                    && Objects.equals(nowTitle, trackTitle) && Objects.equals(nowArtist, trackArtist)
+                    && Objects.equals(nowApp, trackApp)
+                    && (art == artwork || art != null && artwork != null && art.sameAs(artwork));
+            trackPlaying = activeNow;
+            if (same) return;
             title = nowTitle;
             trackTitle = nowTitle;
             trackArtist = nowArtist;
             trackApp = nowApp;
+            artwork = art;
+            actions = acts;
+            durationMs = dur;
             text = now;
             changed.run();
+        }
+
+        /** The title the app gives the track, or its package name when it gives none. */
+        private static String titleOf(MediaController mc, MediaMetadata m) {
+            MediaDescription d = m == null ? null : m.getDescription();
+            CharSequence t = d == null ? null : d.getTitle();
+            return TextUtils.isEmpty(t) ? mc.getPackageName() : t.toString().trim();
+        }
+
+        /** The artist: the subtitle most players give, else the metadata's artist tag; null when neither is there. */
+        private static String artistOf(MediaMetadata m) {
+            if (m == null) return null;
+            MediaDescription d = m.getDescription();
+            CharSequence sub = d == null ? null : d.getSubtitle();
+            if (TextUtils.isEmpty(sub)) sub = m.getText(MediaMetadata.METADATA_KEY_ARTIST);
+            return TextUtils.isEmpty(sub) ? null : sub.toString().trim();
+        }
+
+        /** The cover art: album art when the app gives one, else its artwork (never the small notification icon). */
+        private static Bitmap artworkOf(MediaMetadata m) {
+            if (m == null) return null;
+            Bitmap b = m.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
+            if (b == null) b = m.getBitmap(MediaMetadata.METADATA_KEY_ART);
+            return b == null || b.getWidth() <= 0 || b.getHeight() <= 0 ? null : b;
         }
 
         private String appName(String pkg) {
@@ -171,7 +251,7 @@ public class NowPlaying extends NotificationListenerService {
             return app;
         }
 
-        /** "Title · Artist · App": the parts the app gives, then its name; null when there's none of them. */
+        /** "Title • Artist • App": the parts the app gives, then its name; null when there's none of them. */
         private String describe(MediaController mc) {
             List<String> parts = new ArrayList<>();
             MediaMetadata m = mc.getMetadata();
@@ -181,6 +261,72 @@ public class NowPlaying extends NotificationListenerService {
             String app = appName(mc.getPackageName());
             if (!app.isEmpty() && !parts.contains(app)) parts.add(app);
             return parts.isEmpty() ? null : TextUtils.join(" · ", parts);
+        }
+
+        /** Pause the track on the slab, or resume a paused one. A track paused here stays on the slab until its app lets it go. */
+        void toggle() {
+            MediaController mc = current;
+            if (mc == null) return;
+            PlaybackState s = mc.getPlaybackState();
+            MediaController.TransportControls tc = mc.getTransportControls();
+            if (s == null || tc == null) return;
+            try {
+                int state = s.getState();
+                if (state == PlaybackState.STATE_PLAYING || state == PlaybackState.STATE_BUFFERING
+                        || state == PlaybackState.STATE_CONNECTING) {
+                    keptKey = mc.getPackageName() + "|" + titleOf(mc, mc.getMetadata());
+                    tc.pause();
+                } else {
+                    tc.play();
+                }
+            } catch (RuntimeException e) {
+                AppLog.w("now playing toggle: " + e.getClass().getSimpleName());
+            }
+        }
+
+        /** Next or previous track: the session's own skip, or the remote's media key when the session doesn't offer it. */
+        void skip(boolean next) {
+            MediaController mc = current;
+            if (mc == null) return;
+            PlaybackState s = mc.getPlaybackState();
+            long wanted = next ? PlaybackState.ACTION_SKIP_TO_NEXT : PlaybackState.ACTION_SKIP_TO_PREVIOUS;
+            try {
+                if (s != null && (s.getActions() & wanted) != 0) {
+                    MediaController.TransportControls tc = mc.getTransportControls();
+                    if (tc != null) {
+                        if (next) tc.skipToNext();
+                        else tc.skipToPrevious();
+                        return;
+                    }
+                }
+            } catch (RuntimeException e) {
+                AppLog.w("now playing skip: " + e.getClass().getSimpleName());
+            }
+            AudioManager am = context.getSystemService(AudioManager.class);
+            if (am == null) return;
+            int code = next ? KeyEvent.KEYCODE_MEDIA_NEXT : KeyEvent.KEYCODE_MEDIA_PREVIOUS;
+            try {
+                long t = SystemClock.uptimeMillis();
+                am.dispatchMediaKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, code, 0));
+                am.dispatchMediaKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_UP, code, 0));
+            } catch (RuntimeException e) {
+                AppLog.w("now playing key: " + e.getClass().getSimpleName());
+            }
+        }
+
+        /** How far the track is now (ms): the session's last reported position plus the time since, while it plays. */
+        long positionMs() {
+            MediaController mc = current;
+            if (mc == null) return 0;
+            PlaybackState s = mc.getPlaybackState();
+            if (s == null) return 0;
+            long p = s.getPosition();
+            if (p < 0) return 0;
+            if (trackPlaying && s.getPlaybackSpeed() > 0) {
+                long dt = SystemClock.elapsedRealtime() - s.getLastPositionUpdateTime();
+                if (dt > 0 && dt < 12L * 3600_000L) p += (long) (dt * s.getPlaybackSpeed());
+            }
+            return p;
         }
     }
 }

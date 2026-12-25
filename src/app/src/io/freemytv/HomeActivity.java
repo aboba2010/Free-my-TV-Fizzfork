@@ -1,12 +1,15 @@
 package io.freemytv;
 
 import android.app.Activity;
+import android.content.ActivityNotFoundException;
+import android.content.ComponentName;
 import android.content.Intent;
 import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
 import android.os.SystemClock;
+import android.speech.RecognizerIntent;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -231,6 +234,42 @@ public class HomeActivity extends Activity {
     /** When Home was last pressed, and how soon the second press counts (Settings > Home Settings). */
     private long lastHome;
     private static final long TWICE_MS = 700;
+
+    /** The Search tab's voice orb (HomeView.startVoiceSearch). */
+    private static final int REQUEST_VOICE = 4101;
+
+    /**
+     * Opens the TV's speech input for the Search tab: Google TV's own voice overlay (Katniss' VoiceInputActivity)
+     * when it is there, answering with the recognized text through onActivityResult; otherwise whichever speech
+     * activity answers RecognizerIntent. Katniss records under its own app, so this app needs no microphone permission.
+     */
+    void startVoice() {
+        Intent in = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+        in.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+        in.putExtra(RecognizerIntent.EXTRA_LANGUAGE, Ui.locale().toString().replace('_', '-'));
+        in.putExtra(RecognizerIntent.EXTRA_PROMPT, Ui.tr("Search"));
+        in.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false);
+        in.setComponent(new ComponentName("com.google.android.katniss",
+                "com.google.android.apps.tvsearch.voice.voiceinput.VoiceInputActivity"));
+        try {
+            startActivityForResult(in, REQUEST_VOICE);
+        } catch (ActivityNotFoundException | SecurityException e) {
+            in.setComponent(null);
+            try {
+                startActivityForResult(in, REQUEST_VOICE);
+            } catch (RuntimeException ex) {
+                AppLog.w("voice search: " + ex.getClass().getSimpleName());
+            }
+        }
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQUEST_VOICE) {
+            if (home != null) home.onVoiceResult(resultCode, data);
+            return;
+        }
+        super.onActivityResult(requestCode, resultCode, data);
+    }
 
     @Override protected void onDestroy() {
         if (home != null) {
