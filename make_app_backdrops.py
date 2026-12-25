@@ -635,6 +635,80 @@ def space_shows():
     return finish(img, 0.5, rgb("#04020c"))
 
 
+def space_search():
+    """Search tab: a cosmic magnifying glass in the open top strip - a gold-rimmed glass lens full of magnified stars
+    and a tiny constellation it has just found, its handle sliding behind the frosted slab, over a teal / indigo
+    nebula with warm amber light and a teal planet limb rising from the bottom right."""
+    rng = np.random.default_rng(3303)
+    rys = W / H
+    lcx, lcy, lr = 0.60, 0.108, 0.056
+    arr = _space_base("#02090f", "#06131f", "#020910")
+    # teal / deep-sea nebulae with a warm amber wash on the right that frames the golden lens
+    _add_nebula(arr, rng, 0.14, 0.10, 0.40, 0.26, (30, 170, 190), 0.52, angle=-0.3)
+    _add_nebula(arr, rng, 0.86, 0.16, 0.36, 0.26, (230, 150, 55), 0.36, angle=0.25)
+    _add_nebula(arr, rng, 0.18, 0.62, 0.40, 0.30, (28, 110, 205), 0.44, angle=0.2)
+    _add_nebula(arr, rng, 0.84, 0.64, 0.38, 0.30, (24, 160, 150), 0.44, angle=-0.25)
+    _add_nebula(arr, rng, 0.50, 0.46, 0.54, 0.36, (40, 66, 170), 0.34, angle=0.1)
+    _add_nebula(arr, rng, 0.58, 0.20, 0.30, 0.20, (240, 175, 80), 0.24, angle=-0.15)
+    _add_nebula(arr, rng, 0.32, 0.30, 0.30, 0.20, (40, 190, 200), 0.28, angle=0.35)
+    # stars everywhere, plus a brighter, denser cluster inside the lens (what the magnifying glass is looking at)
+    _add_stars(arr, rng, 2200, 0.80, 1.0)
+    _add_stars(arr, rng, 120, 0.95, 1.9, lambda x, y: ((x - lcx) / lr) ** 2 + ((y - lcy) / (lr * rys)) ** 2 < 0.92)
+    _add_stars(arr, rng, 150, 1.0, 2.0)
+    img = _to_image(arr)
+    img = glow(img, 0.60, 0.12, 0.15, 0.10, (255, 200, 120), 0.46, 2.6)
+    img = glow(img, 0.13, 0.12, 0.12, 0.08, (110, 225, 235), 0.42, 2.8)
+    img = glow(img, lcx, lcy, lr * 1.05, lr * 1.05 * rys, (255, 214, 130), 0.50, 2.2)
+    img = glow(img, lcx, lcy, lr * 0.66, lr * 0.66 * rys, (140, 230, 240), 0.34, 2.4)
+    # a tiny constellation inside the lens, found by the search: thin gold lines between bright aqua / white stars
+    cpts = [(lcx - 0.020, lcy - 0.010), (lcx + 0.004, lcy - 0.024), (lcx + 0.022, lcy + 0.002),
+            (lcx - 0.004, lcy + 0.025)]
+    cxy = [(x, y) for x, y in cpts]
+    for i in range(len(cxy) - 1):
+        img = line(img, [cxy[i], cxy[i + 1]], 0.0030, (255, 230, 170), 0.55)
+    img = sparkles(img, [(x, y, 0.012 if i == 1 else 0.009, 0.18 * i) for i, (x, y) in enumerate(cxy)],
+                   (255, 246, 220), 0.95)
+    # magnified stars scattered inside the glass
+    srng = np.random.default_rng(3313)
+    mpts = []
+    for i in range(13):
+        ang = srng.uniform(0, math.tau)
+        rad = lr * 0.80 * math.sqrt(srng.uniform(0.02, 1.0))
+        x = lcx + rad * math.cos(ang)
+        y = lcy + rad * math.sin(ang) * rys
+        if any(abs(x - cx) < 0.010 and abs(y - cy) < 0.018 for cx, cy in cxy):
+            continue
+        mpts.append((x, y, srng.uniform(0.0035, 0.0080), srng.uniform(0, 0.6)))
+    img = sparkles(img, mpts, (200, 240, 255), 0.75)
+    # golden magnifying-glass rim (soft halo, warm outer ring, bright core, cool inner bevel)
+    img = circ_ring(img, lcx, lcy, lr, 0.018, (255, 190, 90), None, 0.30, None, 0.012)
+    img = circ_ring(img, lcx, lcy, lr, 0.0085, (255, 214, 130), (255, 176, 70), 0.96)
+    img = circ_ring(img, lcx, lcy, lr, 0.0030, (255, 248, 220), None, 0.80, (200, 340))
+    img = circ_ring(img, lcx, lcy, lr - 0.010, 0.0026, (120, 230, 235), None, 0.55, (20, 190))
+    # the handle: from the lens edge down-right at 45 degrees, sliding behind the frosted slab
+    dx, dy = 0.7071, 0.7071
+    off = lr * 0.94
+    p0 = (lcx + off * dx, lcy + off * dy * rys)
+    p1 = (lcx + (lr * 2.05) * dx, lcy + (lr * 2.05) * dy * rys)
+    img = ribbon(img, [p0, p1], 0.034, (255, 200, 110), (190, 116, 42), 0.20, 0.014)
+    img = ribbon(img, [p0, p1], 0.026, (255, 214, 130), (214, 138, 52), 0.96)
+    img = ribbon(img, [(p0[0] + 0.004, p0[1] + 0.003), (p1[0] - 0.006, p1[1] - 0.005)], 0.009,
+                 (255, 248, 218), (255, 226, 160), 0.80)
+    # a thin scanning arc around the lens, like a radar sweep: two faint concentric arcs
+    img = circ_ring(img, lcx, lcy, lr * 1.34, 0.0032, (130, 225, 235), None, 0.34, (150, 250), 0.003)
+    img = circ_ring(img, lcx, lcy, lr * 1.46, 0.0022, (255, 222, 150), None, 0.26, (20, 95), 0.002)
+    # teal planet limb rising from the bottom right, with a bright aqua atmosphere
+    img = _limb_planet(img, 1.05, 1.39, 0.70, (110, 225, 220), (46, 180, 190), (3, 14, 24), 0.55, (178, 292), 0.016)
+    img = circ_ring(img, 1.05, 1.39, 0.686, 0.003, (220, 255, 250), None, 0.55, (186, 270), 0.004)
+    # hero stars and a shooting star in the open strip
+    img = sparkles(img, [(0.35, 0.050, 0.008, 0.2), (0.44, 0.130, 0.007, 0.5), (0.75, 0.040, 0.009, 0.1),
+                         (0.86, 0.085, 0.007, 0.35), (0.815, 0.150, 0.008, 0.4), (0.95, 0.24, 0.007, 0.2),
+                         (0.018, 0.44, 0.008, 0.3), (0.965, 0.82, 0.008, 0.5), (0.035, 0.80, 0.009, 0.1)],
+                    (230, 245, 255), 0.9)
+    img = _comet(img, 0.28, 0.020, 0.355, 0.090, (255, 238, 200), 0.005, 0.85)
+    return finish(img, 0.5, rgb("#020910"))
+
+
 def with_veils(img, strength=1.0):
     """Bakes the soft dark top/bottom veils into the wallpaper (keeps the header, tabs and shelf readable)."""
     arr = np.asarray(img).astype(np.float32)
@@ -660,7 +734,8 @@ def main():
     os.makedirs(OUT, exist_ok=True)
     only = set(sys.argv[1:])
     arts = (("twitch", twitch, 1.0), ("play", play, 1.0), ("ytmusic", ytmusic, 1.0), ("youtube", youtube, 1.0),
-            ("lampa", lampa, 1.0), ("space_movies", space_movies, 0.42), ("space_shows", space_shows, 0.42))
+            ("lampa", lampa, 1.0), ("space_movies", space_movies, 0.42), ("space_shows", space_shows, 0.42),
+            ("space_search", space_search, 0.42))
     for key, fn, veil in arts:
         if only and key not in only:
             continue

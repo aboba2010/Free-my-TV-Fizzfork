@@ -103,15 +103,17 @@ final class HoverMusic {
 
     /** The Movies / Shows tabs' loop: weightless deep-space ambient (track 9, Cosmos). */
     static final int SPACE_TRACK = 9;
+    /** The Search tab's loop: mysterious radar sweep and echoing glass notes (track 10, Signal). */
+    static final int SEARCH_TRACK = 10;
 
     /** The app now focused on the shelf, or null for no music. Cheap to call on every frame: repeats are ignored. */
     void hover(HomeApps.Item it) {
         request(it == null ? "" : it.key + "|" + it.pkg, it == null ? 0 : trackFor(it.key, it.pkg));
     }
 
-    /** The Movies / Shows tabs: their own space loop instead of a shelf app's tune. */
-    void space() {
-        request("space", SPACE_TRACK);
+    /** The Movies / Shows / Search tabs: their own space loops instead of a shelf app's tune. */
+    void space(int track) {
+        request(track == SEARCH_TRACK ? "search" : "space", track);
     }
 
     private void request(final String key, final int track) {

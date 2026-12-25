@@ -11,6 +11,7 @@ import android.bluetooth.BluetoothHeadset;
 import android.bluetooth.BluetoothManager;
 import android.bluetooth.BluetoothProfile;
 import android.content.BroadcastReceiver;
+import android.content.ComponentName;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
@@ -24,6 +25,7 @@ import android.graphics.BitmapShader;
 import android.graphics.Matrix;
 import android.graphics.BlurMaskFilter;
 import android.graphics.Canvas;
+import android.graphics.Color;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Rect;
@@ -44,12 +46,17 @@ import android.os.SystemClock;
 import android.os.UserHandle;
 import android.os.storage.StorageManager;
 import android.os.storage.StorageVolume;
+import android.text.Editable;
 import android.text.InputFilter;
+import android.text.InputType;
 import android.text.Layout;
 import android.text.StaticLayout;
 import android.text.TextPaint;
 import android.text.TextUtils;
+import android.text.TextWatcher;
+import android.util.TypedValue;
 import android.view.Choreographer;
+import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
@@ -57,7 +64,9 @@ import android.view.ViewGroup;
 import android.view.accessibility.AccessibilityManager;
 import android.view.accessibility.AccessibilityNodeProvider;
 import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -133,8 +142,9 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private static final int L_INK = 0xFF1D1D1F, L_DIM = 0xFF6E6E73, L_FAINT = 0xFF8E8E93;
     private static String[] tabs;
     private static int tabsGeneration = -1;
-    private static final String[] TAB_KIND = {null, "movie", "tv"};
-    private static final int Z_TOP = 4, Z_CARDS = 5, Z_WATCH = 6, Z_LAMPA = 7;
+    private static final int TABS = 4, TAB_SEARCH = 3;
+    private static final String[] TAB_KIND = {null, "movie", "tv", null};
+    private static final int Z_TOP = 4, Z_CARDS = 5, Z_WATCH = 6, Z_LAMPA = 7, Z_SEARCH = 13;   // 13: the next free group id (WIDGETS is 8)
 
     private final Activity activity;
     private final Scene scene = new Scene();
@@ -205,9 +215,9 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private int tab, topIndex, cardIndex;
     private int widgetIndex;    // with TalkBack on, the drawer's weather (0) or quotes (1) card can take the focus
     private List<Recs.Pick> cards = new ArrayList<>();
-    // The three tabs, then the round buttons at the top right (up to HomeApps.MAX_TOP).
-    private final Spring[] topFocus = new Spring[3 + HomeApps.MAX_TOP];
-    private final RectF[] topRects = new RectF[3 + HomeApps.MAX_TOP];
+    // The tabs, then the round buttons at the top right (up to HomeApps.MAX_TOP).
+    private final Spring[] topFocus = new Spring[TABS + HomeApps.MAX_TOP];
+    private final RectF[] topRects = new RectF[TABS + HomeApps.MAX_TOP];
     private final Spring[] cardFocus = new Spring[Recs.MAX_CARDS];
     /** How open (wide) each card is: 1 for the one at cardIndex, 0 for the others; the widths always add up to the same. */
     private final Spring[] cardOpen = new Spring[Recs.MAX_CARDS];
@@ -246,6 +256,26 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private int lampaIndex;              // the poster under the focus (Z_LAMPA: the slab's list)
     private final Spring[] lampaFocus = new Spring[LampaHistory.MAX];
     private final RectF lampaHitRect = new RectF();
+    // Search tab (clock look): the prompt field and TMDB results on the slab (Z_SEARCH). The prompt is typed into a
+    // transparent EditText laid over the field's line; the canvas draws the text in the line and the result cards.
+    private static final int SEARCH_IDLE = 0, SEARCH_LOADING = 1, SEARCH_DONE = 2, SEARCH_EMPTY = 3, SEARCH_ERROR = 4;
+    private static final int SEARCH_VISIBLE = 6;   // result cards on screen at once (the date badge takes the rest); the rest scroll in
+    private final Spring searchFocus = new Spring(0.26f, 0.85f, 0);
+    private String lastSearch = "";
+    private final RectF searchHitRect = new RectF();
+    private int searchIndex;                // Z_SEARCH: 0 = the prompt field, 1..n = the result below it
+    private int searchState = SEARCH_IDLE;
+    private String searchError = "";
+    private final List<TmdbSearch.Result> searchResults = new ArrayList<>();
+    private final Spring[] resultFocus = new Spring[TmdbSearch.MAX];
+    private final Spring resultScroll = new Spring(0.32f, 0.78f, 0);
+    private String[] searchTitles, searchMetas;
+    private final Bitmap[] searchPosters = new Bitmap[TmdbSearch.MAX];
+    private float searchTextsK;
+    private int searchTextsGen = -1;
+    private int searchToken;                // only the latest search's answer is shown
+    private EditText searchEdit;            // transparent overlay over the slab's field: the keyboard types into it
+    private boolean searchEditing, searchSetText;
     private int badgeDateKey = -1, badgeDateGen = -1;
     private String badgeDateLabel = "", badgeSubLabel = "", badgeSubKey = "";
     // Per-app wallpapers in the clock look: the focused shelf app's picture fades in behind the screen, its glass
@@ -826,6 +856,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         }
         for (int i = 0; i < watchFocus.length; i++) watchFocus[i] = new Spring(0.32f, 0.78f, 0);
         for (int i = 0; i < lampaFocus.length; i++) lampaFocus[i] = new Spring(0.26f, 0.85f, 0);
+        for (int i = 0; i < resultFocus.length; i++) resultFocus[i] = new Spring(0.26f, 0.85f, 0);
         topMode = Prefs.topContent();
         watchArt = new WatchArt(a, () -> {
             heroDirty = true;
@@ -922,6 +953,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         HomeApps.forgetCvteArrives(askReload);   // even a screen destroyed without ever running
         if (!running) return;
         running = false;
+        finishSearchEditing();
         Plex.setListener(null);
         handler.removeCallbacks(bgFollow);
         cancelReorder(true);
@@ -957,6 +989,12 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         }
         click.release();
         hover.release();
+        if (searchEdit != null) {
+            ViewGroup parent = searchEdit.getParent() instanceof ViewGroup ? (ViewGroup) searchEdit.getParent() : null;
+            if (parent != null) parent.removeView(searchEdit);
+            searchEdit = null;
+            searchEditing = false;
+        }
         watchArt.close();   // its thread is shared: nothing is left running for this view
         posterArt.close();
     }
@@ -967,6 +1005,8 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
      */
     void reset(boolean animated) {
         wake();
+        finishSearchEditing();
+        searchIndex = 0;
         cancelReorder(!animated);
         closeMenu(!animated);
         closeAppMenu();
@@ -997,10 +1037,10 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         if (reorderTop) cancelReorder(true);
         lightButtons.clear();
         lightButtons.addAll(list);
-        if (zone == Z_TOP && topIndex >= 3 + lightButtons.size()) {
-            topIndex = 2 + lightButtons.size();
-            if (topIndex < 3 && !picksOn() && !clockMode()) zone = Z_SHELF;   // without the picks the tabs can't hold focus
-            else if (topIndex < 3) selectTab(topIndex);
+        if (zone == Z_TOP && topIndex >= TABS + lightButtons.size()) {
+            topIndex = TABS - 1 + lightButtons.size();
+            if (topIndex < TABS && !picksOn() && !clockMode()) zone = Z_SHELF;   // without the picks the tabs can't hold focus
+            else if (topIndex < TABS) selectTab(topIndex);
             retarget(true);
         }
         layoutLight();
@@ -1010,7 +1050,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     /** The tab names, made again only when the language changes (they are drawn on every frame). */
     private static String[] tabs() {
         if (tabsGeneration != Ui.generation) {
-            tabs = new String[] {Ui.tr("Explore"), Ui.tr("Movies"), Ui.tr("Shows")};
+            tabs = new String[] {Ui.tr("Explore"), Ui.tr("Movies"), Ui.tr("Shows"), Ui.tr("Search")};
             tabsGeneration = Ui.generation;
         }
         return tabs;
@@ -1113,6 +1153,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         burnStep = step;
         burnX = BurnIn.x(step, k);
         burnY = BurnIn.y(step, k);
+        if (searchEdit != null) layoutSearchEdit();
         invalidate();   // the parent draws the layers: moving them changes its display list, not theirs
     }
 
@@ -1154,6 +1195,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         bgLayerB.setVisibility(INVISIBLE);
         sky.setVisibility(INVISIBLE);
         updatePicks();
+        if (searchEdit != null) layoutSearchEdit();
         motionDirty = true;
         wake();
     }
@@ -1259,6 +1301,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         boolean heroMoving = heroFocus.step(dt);
         boolean topMoving = step(topFocus, dt) | topReorderFrame, cardsMoving = step(cardFocus, dt) | step(cardOpen, dt) | cardScroll.step(dt)
                 | step(watchFocus, dt) | watchScroll.step(dt) | step(lampaFocus, dt);
+        boolean searchMoving = searchFocus.step(dt) | step(resultFocus, dt) | resultScroll.step(dt);
         boolean tintMoving = tintMix.step(dt);
         if (tintMoving) {
             sky.invalidate();
@@ -1279,7 +1322,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             }
         }
         if (topMoving) status.invalidate();
-        heroMoving |= topMoving | cardsMoving;
+        heroMoving |= topMoving | cardsMoving | searchMoving;
         boolean drawerItemsMoving = step(drawerFocus, dt);
         boolean gridMoving = step(gridFocus, dt) | scroll.step(dt);
         boolean drawerMoving = drawer.step(dt);
@@ -1493,15 +1536,16 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         // Silent while any app plays media (music, a video): the hover loops never talk over YouTube Music or a film.
         boolean audible = running && Prefs.sounds() && playing.text == null && !sheetOpen && !drawerOpen;
         boolean on = audible && zone == Z_SHELF && !shelf.isEmpty() && shelfIndex >= 0 && shelfIndex < shelf.size();
-        // On the Movies / Shows tabs the focused shelf app keeps its own tune; everywhere else on those tabs (the tabs
-        // and the poster row) the home plays the tabs' space loop instead.
+        // On the Movies, Shows and Search tabs the focused shelf app keeps its own tune; everywhere else on those
+        // tabs (the tabs and the slab) the home plays the tab's own loop instead (Cosmos for Movies and Shows, Signal
+        // for Search).
         boolean space = audible && !on && clockMode() && tab != 0;
         HomeApps.Item it = on ? shelf.get(shelfIndex) : null;
-        String key = on ? it.key : space ? "@space" : "";
+        String key = on ? it.key : space ? (tab == TAB_SEARCH ? "@search" : "@space") : "";
         if (!key.equals(hoverKeyNow)) {
             hoverKeyNow = key;
             if (on) hover.hover(it);
-            else if (space) hover.space();
+            else if (space) hover.space(tab == TAB_SEARCH ? HoverMusic.SEARCH_TRACK : HoverMusic.SPACE_TRACK);
             else hover.hover(null);
         }
         boolean was = tileFx;
@@ -1649,8 +1693,8 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
 
     /**
      * Follows the shelf focus in the clock look: the focused app's wallpaper fades in behind the screen (and into the
-     * glass), and the clock takes the app's colours. The Films and Shows tabs and other top modes keep the emerald
-     * aurora.
+     * glass), and the clock takes the app's colours. The Movies, Shows and Search tabs use their own space scenes and
+     * themes; other top modes keep the emerald aurora.
      */
     private void updateAppBackdrop() {
         HomeApps.Item it = null;
@@ -1662,11 +1706,14 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                 spaceKey = "space_movies";   // the space scene of the Movies tab
             } else if (tab == 2) {
                 spaceKey = "space_shows";    // the space scene of the Shows tab
+            } else if (tab == TAB_SEARCH) {
+                spaceKey = "space_search";   // the magnifying-glass space scene of the Search tab
             }
         }
         spaceMode = !spaceKey.isEmpty();
         GlassHome.Theme th = spaceKey.equals("space_movies") ? GlassHome.SPACE
                 : spaceKey.equals("space_shows") ? GlassHome.NEBULA
+                : spaceKey.equals("space_search") ? GlassHome.SEARCH
                 : it == null ? GlassHome.EMERALD : GlassHome.themeFor(it.key, it.pkg);
         if (th != clockTheme) {
             clockTheme = th;
@@ -1699,7 +1746,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         // Decode what the next move will show ahead of time on the background thread: the focused app's neighbours on
         // the app tabs, or the other space scene while on the Movies / Shows tabs.
         if (spaceMode) {
-            AppBackdrop.prefetch(getContext(), tab == 1 ? "space_shows" : "space_movies");
+            AppBackdrop.prefetch(getContext(), tab == 1 ? "space_shows" : tab == 2 ? "space_search" : "space_movies");
         } else {
             for (int j = Math.max(0, shelfIndex - 1); j <= Math.min(shelf.size() - 1, shelfIndex + 1); j++) {
                 HomeApps.Item o = shelf.get(j);
@@ -2407,7 +2454,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         Paint text = clock ? lClockQuote : lQuote;
         // The corner buttons' names appear in this row: the quotes fade out while one of them has focus.
         float fade = 1;
-        for (int i = 3; i < 3 + lightButtons.size() && !clock; i++) fade = Math.min(fade, 1 - Ui.clamp(topFocus[i].value));
+        for (int i = TABS; i < TABS + lightButtons.size() && !clock; i++) fade = Math.min(fade, 1 - Ui.clamp(topFocus[i].value));
         if (fade <= 0.01f) return;
         int textColor = text.getColor();
         text.setColor(Ui.alpha(textColor, fade));
@@ -3130,6 +3177,28 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         }
         heroChanged |= aim(watchFocus, !sheetOpen && zone == Z_WATCH ? watchIndex : -1, snap);
         heroChanged |= aim(lampaFocus, !sheetOpen && zone == Z_LAMPA ? lampaIndex : -1, snap);
+        float searchTo = !sheetOpen && zone == Z_SEARCH && searchIndex == 0 ? 1f : 0f;
+        if (searchFocus.target != searchTo) {
+            searchFocus.target = searchTo;
+            heroChanged = true;
+        }
+        if (snap) searchFocus.snap(searchTo);
+        for (int i = 0; i < resultFocus.length; i++) {
+            float to = !sheetOpen && zone == Z_SEARCH && searchIndex == i + 1 && i < searchResultCount() ? 1f : 0f;
+            if (resultFocus[i].target != to) {
+                resultFocus[i].target = to;
+                heroChanged = true;
+            }
+            if (snap) resultFocus[i].snap(to);
+        }
+        float resultScrollTo = zone == Z_SEARCH && searchIndex > 0
+                ? Math.max(0f, Math.min(searchResultCount() - SEARCH_VISIBLE, searchIndex - 1 - (SEARCH_VISIBLE - 1))) : 0f;
+        resultScrollTo = Math.max(0f, resultScrollTo);
+        if (resultScroll.target != resultScrollTo) {
+            resultScroll.target = resultScrollTo;
+            heroChanged = true;
+        }
+        if (snap) resultScroll.snap(resultScrollTo);
         updateTint();
         updateAppBackdrop();
         // The row scrolls so the focused card is at most the third one on screen.
@@ -3596,23 +3665,30 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             hit = lampaAt(x, y);
         }
         if (hit < 0) {
+            z = Z_SEARCH;
+            hit = searchAt(x, y);
+        }
+        if (hit < 0) {
             z = Z_SHELF;
             hit = tileAt(x, y);
         }
         if (!entered(z, hit)) return;
         int now = zone == Z_TOP ? topIndex : zone == Z_CARDS ? cardIndex : zone == Z_WATCH ? watchIndex
-                : zone == Z_LAMPA ? lampaIndex : shelfIndex;
+                : zone == Z_LAMPA ? lampaIndex : zone == Z_SEARCH ? searchIndex : shelfIndex;
         if (zone == z && now == hit) return;
         zone = z;
+        if (searchEditing && !(z == Z_SEARCH && hit == 0)) finishSearchEditing();
         if (z == Z_TOP) {
             topIndex = hit;
-            if (hit < 3) selectTab(hit);   // as with the arrows (and on LG): focusing a tab selects it
+            if (hit < TABS) selectTab(hit);   // as with the arrows (and on LG): focusing a tab selects it
         } else if (z == Z_CARDS) {
             cardIndex = hit;
         } else if (z == Z_WATCH) {
             watchIndex = hit;
         } else if (z == Z_LAMPA) {
             lampaIndex = hit;
+        } else if (z == Z_SEARCH) {
+            searchIndex = hit;
         } else {
             shelfIndex = hit;
         }
@@ -3663,6 +3739,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private void tap(float x, float y) {
         wake();
         if (reordering) return;
+        if (searchEditing && searchAt(x - burnX, y - burnY) != 0) finishSearchEditing();   // a click elsewhere puts the keyboard away
         if (menuOpen) {   // a click on a row picks it; anywhere else closes the menu (never what's behind it)
             int row = menuAt(x, y);
             if (row < 0) {
@@ -3730,6 +3807,14 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             activate();
             return;
         }
+        hit = searchAt(x, y);
+        if (hit >= 0) {
+            zone = Z_SEARCH;
+            searchIndex = hit;
+            retarget(false);
+            activate();
+            return;
+        }
         hit = tileAt(x, y);
         if (hit >= 0) {
             zone = Z_SHELF;
@@ -3754,7 +3839,24 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
      */
     private int topAt(float x, float y) {
         int hit = hit(topRects, x, y);
-        return hit >= 3 + lightButtons.size() || hit >= 0 && hit < 3 && !picksMode() && !clockMode() ? -1 : hit;
+        if (hit < 0) return -1;
+        if (hit >= TABS && hit < TABS + lightButtons.size()) return hit;
+        if (hit < topTabCount()) return hit;
+        return -1;
+    }
+
+    /** How many text tabs can take the focus now: all four in the clock look, three with the picks, none with Continue Watching. */
+    private int topTabCount() {
+        return clockMode() ? TABS : picksMode() ? TABS - 1 : 0;
+    }
+
+    /** Focusable slot after/before `from` in the top row (tabs, then the round buttons), skipping slots that aren't drawn. */
+    private int stepTop(int from, int dx) {
+        int tabsN = topTabCount(), n = tabsN + lightButtons.size(), slot = from;
+        if (from >= TABS) slot = tabsN + (from - TABS);
+        int next = slot + dx;
+        if (next < 0 || next >= n) return from;
+        return next < tabsN ? next : TABS + (next - tabsN);
     }
 
     /**
@@ -3819,6 +3921,18 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
 
     boolean onKey(KeyEvent e) {
         wake();
+        if (searchEditing) {
+            // While the overlay field is focused, the IME usually takes the keys itself. When it doesn't (hardware
+            // keyboard, or the soft keyboard hidden), letters and left/right are left to the EditText; up/down put
+            // the keyboard away and move the focus on; OK submits; Back is handled here as ever.
+            int code = e.getKeyCode();
+            if (code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN) {
+                if (e.getAction() == KeyEvent.ACTION_DOWN) finishSearchEditing();
+            } else if (code != KeyEvent.KEYCODE_BACK && code != KeyEvent.KEYCODE_DPAD_CENTER
+                    && code != KeyEvent.KEYCODE_ENTER && code != KeyEvent.KEYCODE_NUMPAD_ENTER) {
+                return false;
+            }
+        }
         if (menuOpen) return menuKey(e);
         boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
         if (recents != null && recents.isOpen()) {   // not as it fades out: an OK or ▲ then is the home screen's, not a card's
@@ -3909,13 +4023,36 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     }
 
     private void back() {
-        if (sheetOpen && openFolder != null) {
+        if (searchEditing) {
+            finishSearchEditing();   // the keyboard (or the field's editing) closes first, the Search tab stays
+        } else if (sheetOpen && openFolder != null) {
             leaveFolder();
         } else if (sheetOpen) {
             closeSheet();
         } else if (zone == Z_DRAWER || zone == WIDGETS) {
             closeDrawer();
             retarget(false);
+        } else if (zone == Z_SEARCH) {
+            if (searchIndex > 0) {   // from a result back to the prompt
+                searchIndex = 0;
+                retarget(false);
+            } else if (searchState != SEARCH_IDLE || !searchResults.isEmpty()) {
+                // Close the results (and stop a search still on its way); the typed title stays in the field.
+                searchToken++;
+                searchState = SEARCH_IDLE;
+                searchError = "";
+                searchResults.clear();
+                searchTitles = null;
+                searchMetas = null;
+                resultScroll.snap(0);
+                retarget(false);
+                heroDirty = true;
+                if (running) heroLayer.invalidate();
+                wake();
+            } else {
+                zone = Z_SHELF;
+                retarget(false);
+            }
         } else if (zone != Z_SHELF) {
             zone = Z_SHELF;
             retarget(false);
@@ -4106,11 +4243,20 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             it = drawerItems.get(drawerIndex);
             r = drawerRects[drawerIndex];
         } else if (zone == Z_TOP) {
-            if (topIndex < 3) {
+            if (topIndex < TABS) {
+                if (topIndex == TAB_SEARCH) {
+                    // OK on the Search tab goes straight to typing in the slab's field (the tab already shows it).
+                    if (tab != TAB_SEARCH) selectTab(TAB_SEARCH);
+                    zone = Z_SEARCH;
+                    searchIndex = 0;
+                    retarget(false);
+                    startSearchEditing();
+                    return;
+                }
                 selectTab(topIndex);
                 return;
             }
-            it = lightButtons.get(topIndex - 3);
+            it = lightButtons.get(topIndex - TABS);
             r = topRects[topIndex];
         } else if (zone == Z_WATCH) {
             if (watchIndex >= watching.size()) return;
@@ -4119,6 +4265,15 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             return;
         } else if (zone == Z_LAMPA) {
             openLampaCard(lampaIndex);
+            return;
+        } else if (zone == Z_SEARCH) {
+            if (searchIndex > 0) {
+                openSearchResult(searchIndex - 1);
+            } else if (searchEditing) {
+                if (!lastSearch.trim().isEmpty()) submitSearch(lastSearch);   // OK again: search what was typed
+            } else {
+                startSearchEditing();   // OK on the field: the keyboard comes up with the caret in it
+            }
             return;
         } else if (zone == Z_CARDS) {
             Recs.Pick p = cardIndex < cards.size() ? cards.get(cardIndex) : null;
@@ -4583,7 +4738,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
 
     private boolean canReorder() {
         if (sheetOpen || menuOpen) return false;
-        if (zone == Z_TOP) return topIndex >= 3 && topIndex < 3 + lightButtons.size() && lightButtons.size() > 1;
+        if (zone == Z_TOP) return topIndex >= TABS && topIndex < TABS + lightButtons.size() && lightButtons.size() > 1;
         // "Last opened first" places the shelf's apps itself
         if (zone != Z_SHELF || shelfIndex >= shelf.size() || shelf.size() < 2 || Prefs.shelfRecent()) return false;
         return movable(shelf.get(shelfIndex));
@@ -4599,7 +4754,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         orderRevision++;
         reordering = reorderAnim = okHeld = true;
         reorderOrigin = new ArrayList<>(reorderTop ? lightButtons : shelf);
-        liftIndex = reorderTop ? topIndex - 3 : shelfIndex;
+        liftIndex = reorderTop ? topIndex - TABS : shelfIndex;
         reorderAt = SystemClock.uptimeMillis();
         moveLift.target = 1;
         click.open();
@@ -4647,19 +4802,19 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     /** Swaps the lifted app with its neighbor; both slide from where they are to their new slots. */
     private void shiftReorder(int dx) {
         if (reorderTop) {
-            int i = topIndex - 3, j = i + dx;
+            int i = topIndex - TABS, j = i + dx;
             if (j < 0 || j >= lightButtons.size()) return;
             java.util.Collections.swap(lightButtons, i, j);
-            Spring focus = topFocus[3 + i];
-            topFocus[3 + i] = topFocus[3 + j];
-            topFocus[3 + j] = focus;
+            Spring focus = topFocus[TABS + i];
+            topFocus[TABS + i] = topFocus[TABS + j];
+            topFocus[TABS + j] = focus;
             Spring slide = topSlide[i];
             topSlide[i] = topSlide[j];
             topSlide[j] = slide;
-            float d = topRects[3 + i].left - topRects[3 + j].left;
+            float d = topRects[TABS + i].left - topRects[TABS + j].left;
             topSlide[j].value += d;
             topSlide[i].value -= d;
-            topIndex = 3 + j;
+            topIndex = TABS + j;
             liftIndex = j;
             reorderAnim = statusDirty = true;
             wake();
@@ -4748,22 +4903,22 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             moveLift.target = 0;
             int n = reorderTop ? lightButtons.size() : shelf.size();
             if (reorderTop && reorderOrigin != null && reorderOrigin.size() == n) {
-                HomeApps.Item lifted = lightButtons.get(topIndex - 3);
+                HomeApps.Item lifted = lightButtons.get(topIndex - TABS);
                 Spring[] focus = new Spring[n], slide = new Spring[n];
                 for (int a = 0; a < n; a++) {
                     int b = lightButtons.indexOf(reorderOrigin.get(a));
-                    focus[a] = topFocus[3 + b];
+                    focus[a] = topFocus[TABS + b];
                     slide[a] = topSlide[b];
-                    slide[a].value += topRects[3 + b].left - topRects[3 + a].left;
+                    slide[a].value += topRects[TABS + b].left - topRects[TABS + a].left;
                 }
                 lightButtons.clear();
                 lightButtons.addAll(reorderOrigin);
                 for (int a = 0; a < n; a++) {
-                    topFocus[3 + a] = focus[a];
+                    topFocus[TABS + a] = focus[a];
                     topSlide[a] = slide[a];
                 }
                 liftIndex = lightButtons.indexOf(lifted);
-                topIndex = liftIndex + 3;
+                topIndex = liftIndex + TABS;
                 statusDirty = true;
             } else if (!reorderTop && reorderOrigin != null && reorderOrigin.size() == n) {
                 HomeApps.Item lifted = shelf.get(shelfIndex);
@@ -4845,8 +5000,12 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             for (int i = 0; i < others.size(); i++) out.add(a11yId(GRID, i));
             return;
         }
-        for (int i = picksMode() ? 0 : 3; i < 3 + lightButtons.size(); i++) out.add(a11yId(Z_TOP, i));
+        for (int i = picksMode() ? 0 : TABS; i < TABS + lightButtons.size(); i++) out.add(a11yId(Z_TOP, i));
         if (clockMode() && tab != 0) for (int i = 0; i < lampaSlots(); i++) out.add(a11yId(Z_LAMPA, i));
+        if (clockMode() && tab == TAB_SEARCH) {
+            out.add(a11yId(Z_SEARCH, 0));
+            for (int i = 0; i < searchResultCount(); i++) out.add(a11yId(Z_SEARCH, i + 1));
+        }
         for (int i = 0; i < Math.min(Recs.MAX_CARDS, cards.size()); i++) out.add(a11yId(Z_CARDS, i));
         if (continueMode()) for (int i = 0; i < watching.size(); i++) out.add(a11yId(Z_WATCH, i));
         if (continueMode() && spokenWatchNote() != null) out.add(a11yId(WATCH_NOTE, 0));   // the row's note, read as text
@@ -4874,8 +5033,13 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                     return Ui.trf("Moving {app}, position {n} of {total}",
                             "app", label(lightButtons, i - 3), "n", i - 2, "total", lightButtons.size());
                 }
-                if (i >= 3) return label(lightButtons, i - 3);
-                return Ui.trf("{name}, tab {i} of {n}", "name", tabs()[i], "i", i + 1, "n", 3);
+                if (i >= TABS) return label(lightButtons, i - TABS);
+                return Ui.trf("{name}, tab {i} of {n}", "name", tabs()[i], "i", i + 1, "n", TABS);
+            case Z_SEARCH:
+                if (i == 0) return Ui.tr("Search") + ": " + (lastSearch.isEmpty() ? Ui.tr("Movie or series title…") : lastSearch);
+                if (i - 1 >= searchResultCount()) return "";
+                TmdbSearch.Result sr = searchResults.get(i - 1);
+                return sr.title + (sr.meta != null && !sr.meta.isEmpty() ? ", " + sr.meta : "") + ". Lampa";
             case Z_CARDS: return i < cards.size() ? pickText(cards.get(i)) : "";
             case Z_LAMPA: {
                 List<LampaHistory.Entry> l = lampaList();
@@ -4934,9 +5098,19 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                 break;
             }
             case Z_TOP:
-                if (i >= 3 + lightButtons.size()) return false;
+                if (i >= TABS + lightButtons.size()) return false;
                 a11yRect.set(topRects[i]);
-                dy = (i < 3 ? heroLayer : status).getTranslationY();
+                dy = (i < TABS ? heroLayer : status).getTranslationY();
+                break;
+            case Z_SEARCH:
+                if (!clockMode() || tab != TAB_SEARCH) return false;
+                if (i == 0) {
+                    GlassHome.slabSearchField(a11yRect, k, glass.slabRect(k));
+                } else {
+                    if (i - 1 >= searchResultCount()) return false;
+                    GlassHome.slabSearchResultRect(a11yRect, k, glass.slabRect(k), i - 1, resultScroll.value);
+                }
+                dy = heroLayer.getTranslationY();
                 break;
             case Z_CARDS:
                 if (i >= Math.min(Recs.MAX_CARDS, cards.size())) return false;
@@ -4993,7 +5167,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         if (group == GRID) return canHold(i);
         if (group == Z_TOP) {
             return !reordering && !menuOpen && !sheetOpen && lightButtons.size() > 1
-                    && i >= 3 && i < 3 + lightButtons.size();
+                    && i >= TABS && i < TABS + lightButtons.size();
         }
         if (group == Z_SHELF) {   // TalkBack's long click lifts the app or opens its menu, as holding OK does
             if (Prefs.appOptions().equals("all") && !reordering && !menuOpen && !sheetOpen && i < shelf.size() && shelfMenuFor(shelf.get(i))) return true;
@@ -5011,6 +5185,8 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             case Z_TOP: return a11yId(Z_TOP, topIndex);
             case Z_CARDS: return cardIndex < cards.size() ? a11yId(Z_CARDS, cardIndex) : -1;
             case Z_LAMPA: return lampaIndex < lampaSlots() ? a11yId(Z_LAMPA, lampaIndex) : -1;
+            case Z_SEARCH: return clockMode() && tab == TAB_SEARCH && searchIndex >= 0 && searchIndex <= searchResultCount()
+                    ? a11yId(Z_SEARCH, searchIndex) : -1;
             case Z_WATCH: return watchIndex < watching.size() ? a11yId(Z_WATCH, watchIndex) : -1;
             case Z_SHELF: return shelf.isEmpty() ? -1 : a11yId(Z_SHELF, shelfIndex);
             case Z_DRAWER: return drawerItems.isEmpty() ? -1 : a11yId(Z_DRAWER, drawerIndex);
@@ -5083,10 +5259,16 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                 widgetIndex = i;
                 break;
             case Z_TOP:
-                if (i >= 3 + lightButtons.size() || (i < 3 && !picksMode() && !clockMode())) return;
+                if (i >= TABS + lightButtons.size() || (i < TABS && !picksMode() && !clockMode())) return;
                 if (drawerOpen) closeDrawer();
                 topIndex = i;
-                if (i < 3) selectTab(i);
+                if (i < TABS) selectTab(i);
+                break;
+            case Z_SEARCH:
+                if (!clockMode() || tab != TAB_SEARCH || i > searchResultCount()) return;
+                if (drawerOpen) closeDrawer();
+                if (searchEditing) finishSearchEditing();
+                searchIndex = i;
                 break;
             case Z_CARDS:
                 if (i >= cards.size()) return;
@@ -5189,7 +5371,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         // Text tabs; the focus pill extends 26 px past the text (the first tab's text starts at the margin).
         float pad = 26 * k, tabTop = L_TABBAR_TOP * k, tabBottom = (L_TABBAR_TOP + L_TABBAR_H) * k;
         float x = MARGIN * k - pad;
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < TABS; i++) {
             float tw = Math.max(lTabOn.measureText(tabs()[i]), lTab.measureText(tabs()[i]));
             topRects[i].set(x, tabTop, x + tw + 2 * pad, tabBottom);
             snap(topRects[i]);
@@ -5199,7 +5381,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         smallClockW = smallClockWidth();
         if (smallClockW > 0) right -= smallClockW + 16 * k;   // the small clock takes the far right
         for (int i = lightButtons.size() - 1; i >= 0; i--) {
-            topRects[3 + i].set(right - b, cy - b / 2, right, cy + b / 2);
+            topRects[TABS + i].set(right - b, cy - b / 2, right, cy + b / 2);
             right -= b + L_BUTTON_GAP * k;
         }
         float top = L_CARDS_TOP * k, ch = L_CARD_H * k, g = L_CARD_GAP * k, left = MARGIN * k, tall = L_TALL_W * k;
@@ -5229,7 +5411,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         }
     }
 
-    /** The three cards of the current tab (Explore, Movies, Shows) and the background taken from the focused one. */
+    /** The three cards of the current tab (Explore, Movies, Shows; the Search tab shows Explore's) and the background from the focused one. */
     private void updateCards() {
         cardSlots = Prefs.cards();
         if (!picksMode()) {
@@ -5353,8 +5535,13 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         watching = list;
         watchTitles = null;
         watchIndex = Math.min(watchIndex, Math.max(0, list.size() - 1));
-        boolean lost = zone == Z_WATCH && list.isEmpty() || !picksMode() && !clockMode() && (zone == Z_CARDS || zone == Z_TOP && topIndex < 3)
-                || zone == Z_LAMPA && (!clockMode() || tab == 0 || lampaSlots() == 0);
+        // The Search tab belongs to the clock look: leaving it (or the Search slab) sends the focus back to the shelf.
+        if (!clockMode() && tab == TAB_SEARCH) selectTab(0);
+        if (!clockMode() && zone == Z_TOP && topIndex == TAB_SEARCH) topIndex = tab;
+        boolean lost = zone == Z_WATCH && list.isEmpty() || !picksMode() && !clockMode() && (zone == Z_CARDS || zone == Z_TOP && topIndex < TABS)
+                || zone == Z_LAMPA && (!clockMode() || tab == 0 || tab == TAB_SEARCH || lampaSlots() == 0)
+                || zone == Z_SEARCH && (!clockMode() || tab != TAB_SEARCH);
+        if (lost && zone == Z_SEARCH) finishSearchEditing();
         if (modeChanged || lost) zone = Z_SHELF;
         if (modeChanged) {
             updateCards();
@@ -5761,7 +5948,10 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     }
 
     private void selectTab(int index) {
+        if (index < 0 || index >= TABS) return;
+        if (index == TAB_SEARCH && !clockMode()) return;   // the Search tab is part of the clock look only
         if (index == tab) return;
+        if (index != TAB_SEARCH) finishSearchEditing(); else searchIndex = 0;   // leaving Search puts the keyboard away
         tab = index;
         // A tab opens at its first pick, its row at the start: at once, as sliding back would first show the new
         // tab's cards scrolled to where the last tab was.
@@ -5773,7 +5963,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         heroDirty = true;
         // Movies and Shows show Lampa's history: read it fresh each time one is opened, so something watched a
         // moment ago is already there.
-        if (clockMode() && index != 0) refreshLampa();
+        if (clockMode() && (index == 1 || index == 2)) refreshLampa();
     }
 
     private void setLampa(LampaHistory.History h) {
@@ -5829,7 +6019,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
 
     /** The poster under a point on the slab (its title and details lines count too), or -1. */
     private int lampaAt(float x, float y) {
-        if (!clockMode() || tab == 0) return -1;
+        if (!clockMode() || tab != 1 && tab != 2) return -1;
         int n = lampaSlots();
         if (n == 0) return -1;
         RectF slab = glass.slabRect(k);
@@ -5839,6 +6029,275 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             if (lampaHitRect.contains(x, y)) return i;
         }
         return -1;
+    }
+
+    /** The prompt field or a result card on the Search tab under a point (the field has a little slack), or -1. */
+    private int searchAt(float x, float y) {
+        if (!clockMode() || tab != TAB_SEARCH) return -1;
+        RectF slab = glass.slabRect(k);
+        GlassHome.slabSearchField(searchHitRect, k, slab);
+        searchHitRect.inset(-12 * k, -12 * k);
+        if (searchHitRect.contains(x, y)) return 0;
+        int n = searchResultCount();
+        for (int i = 0; i < n; i++) {
+            GlassHome.slabSearchResultRect(searchHitRect, k, slab, i, resultScroll.value);
+            if (searchHitRect.contains(x, y)) return i + 1;
+        }
+        return -1;
+    }
+
+    /**
+     * The transparent EditText laid over the slab's prompt field, made once: the TV's keyboard types into it, but it
+     * draws nothing (transparent text, no background, no cursor) — the canvas draws the typed title in the slab line.
+     */
+    private void ensureSearchEdit() {
+        if (searchEdit != null) return;
+        EditText f = new EditText(activity);
+        f.setSingleLine(true);
+        f.setFilters(new InputFilter[] {new InputFilter.LengthFilter(80)});
+        f.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        f.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        f.setBackground(null);
+        f.setTextColor(Color.TRANSPARENT);
+        f.setHintTextColor(Color.TRANSPARENT);
+        f.setHighlightColor(Color.TRANSPARENT);
+        f.setCursorVisible(false);
+        f.setSelectAllOnFocus(false);
+        f.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+        f.setPadding(0, 0, 0, 0);
+        f.setVisibility(View.GONE);
+        f.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);   // TalkBack reads the slab's virtual field
+        f.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+            }
+
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+            }
+
+            @Override public void afterTextChanged(Editable s) {
+                if (searchSetText) return;
+                String q = s == null ? "" : s.toString();
+                if (q.equals(lastSearch)) return;
+                lastSearch = q;
+                heroDirty = true;
+                if (running) heroLayer.invalidate();
+                wake();
+            }
+        });
+        f.setOnEditorActionListener((v, actionId, event) -> {
+            boolean enter = event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER;
+            if (actionId == EditorInfo.IME_ACTION_SEARCH || actionId == EditorInfo.IME_ACTION_DONE
+                    || actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_SEND || enter) {
+                String q = lastSearch == null ? "" : lastSearch.trim();
+                if (!q.isEmpty()) submitSearch(q);
+                return true;
+            }
+            return false;
+        });
+        activity.addContentView(f, new FrameLayout.LayoutParams(1, 1));
+        searchEdit = f;
+    }
+
+    /** Places the overlay EditText exactly over the slab's prompt field (and sizes its text to sit on the line). */
+    private void layoutSearchEdit() {
+        EditText f = searchEdit;
+        if (f == null || k <= 0) return;
+        GlassHome.slabSearchField(searchHitRect, k, glass.slabRect(k));
+        int left = Math.round(searchHitRect.left + burnX), top = Math.round(searchHitRect.top + burnY);
+        int width = Math.max(1, Math.round(searchHitRect.width())), height = Math.max(1, Math.round(searchHitRect.height()));
+        ViewGroup.LayoutParams raw = f.getLayoutParams();
+        if (raw instanceof FrameLayout.LayoutParams) {
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) raw;
+            if (lp.width != width || lp.height != height || lp.leftMargin != 0 || lp.topMargin != 0) {
+                lp.leftMargin = 0;
+                lp.topMargin = 0;
+                lp.width = width;
+                lp.height = height;
+                f.setLayoutParams(lp);
+            }
+        }
+        f.setX(left);
+        f.setY(top);
+        float size = 36f * k;
+        if (Math.abs(f.getTextSize() - size) > 0.5f) f.setTextSize(TypedValue.COMPLEX_UNIT_PX, size);
+        int pad = Math.round(108 * k), right = Math.round(40 * k);
+        if (f.getPaddingLeft() != pad || f.getPaddingRight() != right) f.setPadding(pad, 0, right, 0);
+    }
+
+    /** OK on the prompt field (or the Search tab): shows the TV's keyboard with the caret in the slab's line. */
+    private void startSearchEditing() {
+        if (!clockMode() || tab != TAB_SEARCH) return;
+        ensureSearchEdit();
+        EditText f = searchEdit;
+        if (f == null) return;
+        if (searchIndex != 0) {
+            searchIndex = 0;
+            retarget(false);
+        }
+        searchEditing = true;
+        searchSetText = true;
+        f.setText(lastSearch);
+        f.setSelection(f.getText().length());
+        searchSetText = false;
+        f.setVisibility(View.VISIBLE);
+        layoutSearchEdit();
+        f.requestFocus();
+        f.postDelayed(this::showSearchKeyboard, 70);
+        heroDirty = true;
+        if (running) heroLayer.invalidate();
+        wake();
+    }
+
+    /** Brings up the TV's keyboard for the prompt a moment after its field got the focus. */
+    private void showSearchKeyboard() {
+        EditText f = searchEdit;
+        if (!searchEditing || f == null || !f.hasFocus()) return;
+        try {
+            InputMethodManager imm = (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null) imm.showSoftInput(f, InputMethodManager.SHOW_IMPLICIT);
+        } catch (RuntimeException e) {
+            AppLog.w("search keyboard: " + e.getClass().getSimpleName());
+        }
+    }
+
+    /** Puts the keyboard and the overlay field away; the prompt stays focused on the slab with the typed title. */
+    private void finishSearchEditing() {
+        boolean was = searchEditing;
+        searchEditing = false;
+        EditText f = searchEdit;
+        if (f != null) {
+            try {
+                InputMethodManager imm = (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (imm != null) imm.hideSoftInputFromWindow(f.getWindowToken(), 0);
+            } catch (RuntimeException ignored) {
+            }
+            if (f.hasFocus()) f.clearFocus();
+            if (f.getVisibility() != View.GONE) f.setVisibility(View.GONE);
+        }
+        if (was) {
+            heroDirty = true;
+            if (running) heroLayer.invalidate();
+        }
+    }
+
+    /** Searches TMDB for the typed title; the results (or a loading note) show on the slab in this app. */
+    private void submitSearch(String raw) {
+        String q = raw == null ? "" : raw.trim();
+        if (q.isEmpty()) return;
+        lastSearch = q;
+        finishSearchEditing();
+        searchIndex = 0;
+        searchState = SEARCH_LOADING;
+        searchError = "";
+        searchResults.clear();
+        searchTitles = null;
+        searchMetas = null;
+        resultScroll.snap(0);
+        final int token = ++searchToken;
+        click.open();
+        retarget(false);
+        heroDirty = true;
+        if (running) heroLayer.invalidate();
+        wake();
+        TmdbSearch.search(q, Ui.locale().toString().replace('_', '-'), (list, error) -> onSearchDone(token, list, error));
+    }
+
+    private void onSearchDone(int token, List<TmdbSearch.Result> list, String error) {
+        if (token != searchToken) return;
+        searchResults.clear();
+        if (error != null || list == null) {
+            searchState = SEARCH_ERROR;
+            searchError = error == null ? "" : error;
+        } else {
+            searchResults.addAll(list);
+            searchState = searchResults.isEmpty() ? SEARCH_EMPTY : SEARCH_DONE;
+            searchError = "";
+        }
+        searchTitles = null;
+        searchMetas = null;
+        boolean onSearch = zone == Z_SEARCH;
+        searchIndex = 0;
+        resultScroll.snap(0);
+        retarget(false);
+        heroDirty = true;
+        if (running) {
+            heroLayer.invalidate();
+            wake();
+            if (onSearch && tab == TAB_SEARCH) spoken.readAgain();
+        }
+    }
+
+    /** The result cards on the slab now (0 unless the search has finished with something). */
+    private int searchResultCount() {
+        return searchState == SEARCH_DONE ? Math.min(searchResults.size(), TmdbSearch.MAX) : 0;
+    }
+
+    /** Each result's title and year · rating, cut to its card's width once per answer. */
+    private void prepareSearchTexts() {
+        int n = searchResultCount();
+        if (searchTitles == null || searchTitles.length != n) {
+            searchTitles = new String[n];
+            searchMetas = new String[n];
+        }
+        TextPaint tp = new TextPaint(TextPaint.ANTI_ALIAS_FLAG), mp = new TextPaint(TextPaint.ANTI_ALIAS_FLAG);
+        tp.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+        tp.setTextSize(27 * k);
+        mp.setTypeface(Typeface.DEFAULT);
+        mp.setTextSize(22 * k);
+        float width = (GlassHome.SEARCH_CARD_W - 4) * k;
+        for (int i = 0; i < n; i++) {
+            TmdbSearch.Result r = searchResults.get(i);
+            searchTitles[i] = TextUtils.ellipsize(r.title, tp, width, TextUtils.TruncateAt.END).toString();
+            searchMetas[i] = r.meta == null || r.meta.isEmpty() ? ""
+                    : TextUtils.ellipsize(r.meta, mp, width, TextUtils.TruncateAt.END).toString();
+        }
+        searchTextsK = k;
+        searchTextsGen = Ui.generation;
+    }
+
+    /** The quiet line under the prompt field: the prompt, Searching…, nothing found, or the error. */
+    private String searchNote() {
+        if (searchState == SEARCH_LOADING) return Ui.tr("Searching…");
+        if (searchState == SEARCH_EMPTY) return Ui.trf("Nothing found for “{query}”. Try another title.", "query", lastSearch.trim());
+        if (searchState == SEARCH_ERROR) return Ui.trf("Couldn't reach TMDB: {error}", "error", searchError);
+        if (searchState == SEARCH_DONE && searchResultCount() > 0) return "";
+        return Ui.tr("Press OK and type a movie or series title.");
+    }
+
+    /** OK on a result: opens that title's card in Lampa (the TMDB id, its type and TMDB as the source). */
+    private void openSearchResult(int i) {
+        if (i < 0 || i >= searchResultCount()) return;
+        TmdbSearch.Result r = searchResults.get(i);
+        click.open();
+        boolean opened = false;
+        try {
+            Intent in = new Intent(Intent.ACTION_MAIN);
+            in.setComponent(new ComponentName(LampaHistory.PKG, LampaHistory.PKG + ".MainActivity"));
+            in.putExtra("id", String.valueOf(r.id));
+            in.putExtra("media", r.media);
+            in.putExtra("source", "tmdb");
+            in.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            activity.startActivity(in);
+            opened = true;
+        } catch (RuntimeException ex) {
+            AppLog.w("lampa card: " + ex.getClass().getSimpleName());
+        }
+        if (!opened) {
+            try {
+                Intent launch = HomeApps.launchIntent(getContext().getPackageManager(), LampaHistory.PKG);
+                if (launch != null) {
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                    launch.putExtra("id", String.valueOf(r.id));
+                    launch.putExtra("media", r.media);
+                    launch.putExtra("source", "tmdb");
+                    activity.startActivity(launch);
+                    opened = true;
+                }
+            } catch (RuntimeException ex) {
+                AppLog.w("lampa card launch: " + ex.getClass().getSimpleName());
+            }
+        }
+        if (!opened) showToast(Ui.trf("Couldn't open {app}.", "app", "Lampa"));
     }
 
     /** OK on a poster: opens that card in Lampa with the intent Lampa left in its TV channel row. */
@@ -6079,7 +6538,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         // Text tabs (the selected one in bold, in the main text color); with focus on the tabs, the selected one gets
         // the white pill with a shadow and grows a little (the tvOS focus).
         float focus = Ui.clamp(topFocus[tab].value);
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < topTabCount(); i++) {
             RectF r = topRects[i];
             if (i == tab && focus > 0.01f) {
                 float s = 1 + 0.05f * focus;
@@ -6126,7 +6585,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         // gets the same white tvOS pill as in the picks look.
         float focus = Ui.clamp(topFocus[tab].value);
         String[] names = tabs();
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < TABS; i++) {
             RectF r = topRects[i];
             if (i == tab && focus > 0.01f) {
                 float s = 1 + 0.05f * focus;
@@ -6168,6 +6627,24 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             } else {
                 glass.drawDigits(c, k, slab, clockText, clockTheme);
             }
+        } else if (tab == TAB_SEARCH) {
+            // Search: the prompt field and the TMDB results under it on the slab. Typing goes into the transparent
+            // overlay EditText; the canvas draws the title in the field's line and the posters below it.
+            int count = searchResultCount();
+            if (count > 0) {
+                if (searchTitles == null || searchTitles.length != count || searchTextsK != k || searchTextsGen != Ui.generation) {
+                    prepareSearchTexts();
+                }
+                for (int i = 0; i < count; i++) {
+                    TmdbSearch.Result r = searchResults.get(i);
+                    searchPosters[i] = posterArt.get(r.poster, r.posterKey);
+                }
+            }
+            int focusedResult = zone == Z_SEARCH && searchIndex > 0 && searchIndex - 1 < count ? searchIndex - 1 : -1;
+            glass.drawSearchPanel(c, k, slab, names[tab], Ui.tr("TMDB"), lastSearch, Ui.tr("Movie or series title…"),
+                    searchNote(), zone == Z_SEARCH && searchIndex == 0, searchFocus.value, searchTitles, searchMetas,
+                    searchPosters, posterArt, count, focusedResult,
+                    focusedResult >= 0 ? resultFocus[focusedResult].value : 0f, resultScroll.value);
         } else {
             // Movies and Shows: recently watched in Lampa (read from the history channel Lampa publishes on the TV).
             LampaHistory.History lh = lampa;
@@ -6345,7 +6822,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                 else if (slot >= liftIndex) i = slot + 1;
             }
             HomeApps.Item it = lightButtons.get(i);
-            RectF r = topRects[3 + i];
+            RectF r = topRects[TABS + i];
             float lift = reorderTop && i == liftIndex ? Math.max(0, moveLift.value) : 0;
             float dx = topSlide[i].value;
             boolean transform = dx != 0 || lift > 0.001f;
@@ -6354,7 +6831,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                 c.translate(dx, -6 * k * lift);
                 if (lift > 0.001f) c.rotate(wiggle * lift, r.centerX(), r.centerY());
             }
-            float f = Ui.clamp(topFocus[3 + i].value), s = 1 + 0.1f * f + LIFT_GROW * lift, rad = r.width() / 2 * s;
+            float f = Ui.clamp(topFocus[TABS + i].value), s = 1 + 0.1f * f + LIFT_GROW * lift, rad = r.width() / 2 * s;
             cell.set(r.centerX() - rad, r.centerY() - rad, r.centerX() + rad, r.centerY() + rad);
             tmp.set(cell);
             tmp.offset(0, (6 + 8 * f) * k);
@@ -6382,7 +6859,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         if (smallClockW > 0) drawSmallClock(c, cy);
         if (sleepText.isEmpty()) return;
         // No buttons: the countdown keeps left of the small clock.
-        float right = (lightButtons.isEmpty() ? CONTENT_R * k - smallClockW : topRects[3].left) - 28 * k;
+        float right = (lightButtons.isEmpty() ? CONTENT_R * k - smallClockW : topRects[TABS].left) - 28 * k;
         float tw = lQuote.measureText(sleepText), size = lQuote.getTextSize();
         c.drawText(sleepText, right - tw, cy + Ui.halfCap(lQuote), lQuote);
         Symbols.draw(getContext(), c, "bedtime", right - tw - size * 0.9f, cy, size, lQuote.getColor());
@@ -6424,11 +6901,14 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                 // Up from an empty shelf too: move()'s older zones (the hero, the corner capsule) aren't drawn any more.
                 if (dy >= 0) return false;
                 if (!picksMode()) {
-                    // Clock look: up goes to the slab's posters when the tab shows them (they open in Lampa), else
-                    // to the tabs that switch the slab; Continue Watching: to what you were watching; otherwise
-                    // to the corner buttons.
+                    // Clock look: up goes to the slab's posters when the tab shows them (they open in Lampa), to the
+                    // search prompt on the Search tab, else to the tabs that switch the slab; Continue Watching: to
+                    // what you were watching; otherwise to the corner buttons.
                     if (clockMode()) {
-                        if (tab != 0 && lampaSlots() > 0) {
+                        if (tab == TAB_SEARCH) {
+                            zone = Z_SEARCH;
+                            searchIndex = 0;
+                        } else if (tab != 0 && lampaSlots() > 0) {
                             zone = Z_LAMPA;
                             lampaIndex = shelf.isEmpty() ? 0
                                     : lampaNearest(tileRects[Math.min(shelfIndex, tileRects.length - 1)].centerX());
@@ -6440,7 +6920,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                         zone = Z_WATCH;
                     } else if (!lightButtons.isEmpty()) {
                         zone = Z_TOP;
-                        topIndex = 3;
+                        topIndex = TABS;
                     } else {
                         return true;
                     }
@@ -6449,7 +6929,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                 if (cards.isEmpty()) {
                     if (!picksOn() && lightButtons.isEmpty()) return true;   // no tabs and no buttons above
                     zone = Z_TOP;
-                    topIndex = picksMode() ? tab : 3;
+                    topIndex = picksMode() ? tab : TABS;
                 } else {
                     zone = Z_CARDS;
                     cardIndex = nearest(cardRects, cards.size(), shelf.isEmpty() ? w / 2f : tileRects[shelfIndex].centerX());
@@ -6476,7 +6956,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                 } else if (dy < 0) {
                     if (lightButtons.isEmpty()) return true;
                     zone = Z_TOP;
-                    topIndex = 3;
+                    topIndex = TABS;
                 } else {
                     zone = Z_SHELF;
                 }
@@ -6501,22 +6981,54 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                     if (!shelf.isEmpty()) shelfIndex = nearest(tileRects, tileRects.length, lampaCenterX(lampaIndex));
                 }
                 break;
+            case Z_SEARCH: {
+                // The prompt field and the result cards under it: left/right along the results, up to the Search tab,
+                // down from the field to the first result (or the shelf), down from the results to the shelf.
+                if (searchEditing) finishSearchEditing();
+                int results = searchResultCount();
+                if (dx != 0) {
+                    if (results == 0 || searchIndex == 0 && dx < 0) return true;
+                    int next = Math.max(0, Math.min(results, searchIndex + dx));
+                    if (next == searchIndex) return true;
+                    searchIndex = next;
+                } else if (dy < 0) {
+                    if (searchIndex > 0) {
+                        searchIndex = 0;
+                    } else {
+                        zone = Z_TOP;
+                        topIndex = tab;
+                    }
+                } else {
+                    if (searchIndex == 0 && results > 0) {
+                        searchIndex = 1;
+                    } else {
+                        zone = Z_SHELF;
+                    }
+                }
+                break;
+            }
             case Z_TOP:
-                if (dx != 0 && !picksMode() && !clockMode() && topIndex + dx < 3) return true;   // no tabs to the left
                 if (dy > 0 && !picksMode()) {
-                    if (clockMode() && topIndex == tab && topIndex != 0 && lampaSlots() > 0) {
-                        zone = Z_LAMPA;
-                        clampLampaIndex();
+                    if (clockMode() && topIndex == tab && topIndex != 0) {
+                        if (topIndex == TAB_SEARCH) {
+                            zone = Z_SEARCH;
+                            searchIndex = 0;
+                        } else if (lampaSlots() > 0) {
+                            zone = Z_LAMPA;
+                            clampLampaIndex();
+                        } else {
+                            zone = Z_SHELF;
+                        }
                     } else {
                         zone = !clockMode() && continueMode() && !watching.isEmpty() ? Z_WATCH : Z_SHELF;
                     }
                     break;
                 }
                 if (dx != 0) {
-                    int next = Math.max(picksMode() || clockMode() ? 0 : 3, Math.min(2 + lightButtons.size(), topIndex + dx));
+                    int next = stepTop(topIndex, dx);
                     if (next == topIndex) return true;
                     topIndex = next;
-                    if (topIndex < 3) selectTab(topIndex);   // like Apple TV tabs: focusing a tab selects it
+                    if (topIndex < TABS) selectTab(topIndex);   // like Apple TV tabs: focusing a tab selects it
                 } else if (dy > 0) {
                     if (cards.isEmpty()) {
                         zone = Z_SHELF;
@@ -6524,8 +7036,8 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                         zone = Z_CARDS;
                         cardIndex = nearest(cardRects, cards.size(), topRects[topIndex].centerX());
                     }
-                } else if (topIndex < 3 && !lightButtons.isEmpty()) {
-                    topIndex = 3;   // up from the tabs reaches the corner buttons without walking the row
+                } else if (topIndex < TABS && !lightButtons.isEmpty()) {
+                    topIndex = TABS;   // up from the tabs reaches the corner buttons without walking the row
                 } else {
                     return true;
                 }

@@ -1,4 +1,4 @@
-"""Synthesizes the nine original hover loops as seamless 12 s WAV files (16 kHz stereo).
+"""Synthesizes the ten original hover loops as seamless 12 s WAV files (16 kHz stereo).
 
 Every loop has its own character, so the apps (and the space tabs) are easy to tell apart by ear:
   1 Meadow    - felt piano and a bright music box, 80 bpm, F major
@@ -11,6 +11,8 @@ Every loop has its own character, so the apps (and the space tabs) are easy to t
   8 Glowstone - bright, upbeat kalimba with marimba bass and shaker, 120 bpm, A major pentatonic
   9 Cosmos    - weightless deep-space ambient: wide pads, sub drone, sonar pulse, solar wind and star-bells,
                 50 bpm, D Dorian (the Movies and Shows tabs)
+ 10 Signal    - mysterious search radar: sparse minor pads, a slow scanning pulse, distant radar pings and
+                echoing glass notes, 60 bpm, F-sharp minor (the Search tab)
 Everything is synthesized from scratch (additive sine partials + noise) — no samples or existing melodies. Notes,
 pads and the circular room reverb wrap around the loop end, so the last sample flows into the first without a cut;
 HoverMusic plays them with AudioTrack looping (gapless).
@@ -588,6 +590,41 @@ def track_cosmos(rng):
     return finish(rng, dry, padb, low, wet=0.58, cut=4800, pad_gain=0.17, sub_gain=0.13, rt_decay=1.35)
 
 
+def track_signal(rng):
+    """10 Signal - mysterious search radar: sparse minor pads, a slow scanning pulse, distant radar pings and
+    echoing glass notes, 60 bpm, F-sharp minor (6 bars of 2 s, a mysterious bII lift in the middle)."""
+    dry, padb, low = build(rng)
+    bar = 2.0
+    chords = [  # pad notes, bass root, radar ping note, glass arp (8 eighths), echo bell (time, note, vel)
+        ([54, 57, 61, 66, 69], 42, 90, [78, 85, 81, 85, 78, 73, 78, 81], [(1.15, 94, .20)]),
+        ([50, 57, 62, 66, 69], 38, 86, [74, 81, 78, 86, 81, 78, 74, 81], [(0.85, 93, .18), (1.55, 90, .15)]),
+        ([47, 54, 59, 62, 66], 35, 83, [71, 78, 74, 83, 78, 74, 71, 78], [(1.25, 91, .19)]),
+        ([49, 56, 61, 64, 68], 37, 85, [73, 80, 76, 85, 80, 76, 73, 80], [(0.95, 92, .18), (1.60, 88, .15)]),
+        ([54, 57, 61, 66, 69], 42, 90, [78, 85, 81, 85, 78, 73, 78, 85], [(1.20, 94, .20), (1.65, 90, .15)]),
+        ([50, 57, 62, 66, 69], 38, 86, [74, 81, 78, 86, 81, 78, 74, 81], [(1.10, 93, .18)]),
+    ]
+    for i, (notes, root, ping, arp, echoes) in enumerate(chords):
+        t0 = i * bar
+        for m in notes:
+            put_pad(padb, pad(hz(m), 3.6, rng, attack=1.0, release=1.35, detune=0.005, trem=0.42), t0 - 0.5)
+        put_low(low, sub(hz(root), 2.9, 1.5), t0)
+        # slow scanning pulse: a soft plucked fifth every half second, like a radar sweep
+        for j in range(4):
+            put(dry, pluck(root + (19 if j % 2 == 0 else 24), 0.20 if j in (0, 2) else 0.14, 1.5, 0.46, rng),
+                    t0 + 0.125 + j * 0.5)
+        # distant radar ping and glassy echoes
+        put(dry, bell(ping, 0.20, 3.8, rng), t0 + 0.35)
+        for j, m in enumerate(arp):
+            vel = 0.22 if j in (0, 4) else 0.14
+            put(dry, music_box(m, vel, 2.8, rng), t0 + 0.25 + j * 0.25)
+        for (et, m, vel) in echoes:
+            put(dry, bell(m, vel, 3.4, rng), t0 + et)
+        # low sonar under the first beat: searching the dark
+        put_low(low, sonar(61.7 if i % 2 == 0 else 55.0, 2.6, 0.28), t0)
+    padb += space_wind(rng, cutoff=1100.0) * 0.55
+    return finish(rng, dry, padb, low, wet=0.56, cut=4400, pad_gain=0.16, sub_gain=0.12, rt_decay=1.20)
+
+
 TRACKS = [
     ("Meadow", 101, track_meadow),
     ("Lantern", 202, track_lantern),
@@ -598,6 +635,7 @@ TRACKS = [
     ("Clouds", 707, track_clouds),
     ("Glowstone", 808, track_glowstone),
     ("Cosmos", 909, track_cosmos),
+    ("Signal", 1010, track_signal),
 ]
 
 

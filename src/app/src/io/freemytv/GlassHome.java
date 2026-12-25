@@ -282,6 +282,11 @@ final class GlassHome {
             new int[] {0xFF5E2AC0, 0xFF7B3BDC, 0xFF9A52F2, 0xFFB96CFF, 0xFFD69BFF, 0xFFFFE3FF},
             0xFFCF8CFF, 0xFF12072A, 0x800B0420, 0x330B0420);
 
+    /** Search tab: signal-beam amber and icy starlight (teal to gold) on a deep indigo slab. */
+    static final Theme SEARCH = new Theme("search",
+            new int[] {0xFF186A9C, 0xFF2494C4, 0xFF48C2D8, 0xFF9AE6E2, 0xFFE8F2D2, 0xFFFFF0C2},
+            0xFFFFC35A, 0xFF08142A, 0x80050C1C, 0x33050C1C);
+
     private static final Map<String, Theme> THEMES = new HashMap<>();
     static {
         THEMES.put("twitch", new Theme("twitch",
@@ -1067,6 +1072,216 @@ final class GlassHome {
                 c.drawText(metas[i], left + i * (cw + 28 * k), y + ch + 72 * k, listMeta);
             }
         }
+    }
+
+    /** Where the Search tab's prompt field sits on the slab: HomeView's overlay, hit test, TalkBack and the panel share it. */
+    static void slabSearchField(RectF out, float k, RectF slab) {
+        out.set(slab.left + 64 * k, slab.top + 122 * k, slab.right - 64 * k, slab.top + 210 * k);
+    }
+
+    /** The Search tab's results: one row of six cards (the rest of the right side is the date badge's; up to twelve
+     *  results scroll in as the focus moves along). */
+    static final float SEARCH_CARD_W = 158;
+    private static final float SEARCH_CARD_H = 237, SEARCH_GRID_TOP = 232, SEARCH_CARD_TEXT = 56;
+    private static final int SEARCH_VISIBLE = 6;
+    /** The pitch is seven slots wide: six cards, then a gap before the date badge. */
+    private static final float SEARCH_PITCH_SLOTS = 7;
+
+    /** Distance between two result cards: six cards, then the space for the date badge. */
+    private static float searchPitch(float k, RectF slab) {
+        float left = slab.left + 64 * k, right = slab.right - 64 * k;
+        return (right - left - SEARCH_CARD_W * k) / SEARCH_PITCH_SLOTS;
+    }
+
+    /** Result `i`'s card (poster with its title and details below) on the slab: HomeView's hit test and TalkBack share it. */
+    static void slabSearchResultRect(RectF out, float k, RectF slab, int i, float scroll) {
+        float x = slab.left + 64 * k + (i - scroll) * searchPitch(k, slab);
+        float y = slab.top + SEARCH_GRID_TOP * k;
+        out.set(x, y, x + SEARCH_CARD_W * k, y + (SEARCH_CARD_H + SEARCH_CARD_TEXT) * k);
+    }
+
+    /**
+     * The Search tab's face on the slab: the accent caption and gradient title at the top (like the history lists), a
+     * frosted prompt field with a little golden magnifying glass and the typed title or the hint, and either a quiet
+     * note (the prompt, "Searching…", nothing found, or the error) or the row of TMDB results under the field. The
+     * typed text is drawn here while the transparent EditText over the field only receives the keyboard and IME.
+     * Under the focus (`fieldFocused`, spring `fieldFocus` 0..1) the field grows a warm halo and a caret; under the
+     * focus a result card grows and gets a white glow ring like the history posters.
+     */
+    void drawSearchPanel(Canvas c, float k, RectF slab, String title, String caption, String query, String hint,
+            String note, boolean fieldFocused, float fieldFocus, String[] titles, String[] metas, Bitmap[] posters,
+            PosterArt art, int count, int focused, float resultFocused, float scroll) {
+        float left = slab.left + 64 * k, top = slab.top;
+        int ar = (listAccent >> 16) & 255, ag = (listAccent >> 8) & 255, ab = listAccent & 255;
+        npLabel.setTypeface(listBold);
+        npLabel.setTextSize(22 * k);
+        npLabel.setLetterSpacing(0.14f);
+        npLabel.setColor(listAccent != 0 ? argb(0.92f, Math.min(255, ar + 70), Math.min(255, ag + 55), Math.min(255, ab + 35))
+                : 0xCC8FF5CF);
+        npLabel.setTextAlign(Paint.Align.LEFT);
+        c.drawText(caption, left, top + 42 * k, npLabel);
+        npLabel.setLetterSpacing(0f);
+        if (listHeadGrad == null || listHeadK != k || listHeadAccent != listAccent) {
+            int c0 = listAccent != 0 ? argb(1f, Math.min(255, ar + 150), Math.min(255, ag + 150), Math.min(255, ab + 150)) : 0xFFEFFFF8;
+            int c1 = listAccent != 0 ? argb(1f, Math.min(255, ar + 90), Math.min(255, ag + 90), Math.min(255, ab + 90)) : 0xFFB8F8D6;
+            int c2 = listAccent != 0 ? listAccent : 0xFF6FEFC0;
+            listHeadGrad = new LinearGradient(left, 0, left + 620 * k, 0,
+                    new int[] {c0, c1, c2}, new float[] {0f, 0.55f, 1f}, Shader.TileMode.CLAMP);
+            listHeadK = k;
+            listHeadAccent = listAccent;
+        }
+        npPaint.setTypeface(clockFace);
+        npPaint.setTextSize(56 * k);
+        npPaint.setTextAlign(Paint.Align.LEFT);
+        npPaint.setShader(listHeadGrad);
+        c.drawText(title, left, top + 96 * k, npPaint);
+        npPaint.setShader(null);
+
+        // The prompt field.
+        float f = fieldFocused ? Math.max(0f, Math.min(1f, fieldFocus)) : 0f;
+        slabSearchField(listPoster, k, slab);
+        float grow = 4 * k * f;
+        listPoster.inset(-grow, -grow);
+        float rad = 44 * k + grow;
+        if (f > 0.01f) {
+            // Focused: the white tvOS-style rim with a warm amber halo around the field.
+            listRing.set(listPoster);
+            float out = 3 * k;
+            listRing.inset(-out, -out);
+            listStroke.setStrokeWidth(12 * k);
+            listStroke.setColor(argb(0.16f * f, 255, 195, 90));
+            c.drawRoundRect(listRing, rad + out, rad + out, listStroke);
+            listStroke.setStrokeWidth(6 * k);
+            listStroke.setColor(argb(0.32f * f, 255, 210, 120));
+            c.drawRoundRect(listRing, rad + out, rad + out, listStroke);
+        }
+        glassFill(c, listPoster, rad, 0xFF0C1730, 0.56f, 1f);
+        listFill.setShader(new LinearGradient(0, listPoster.top, 0, listPoster.bottom,
+                0x7A040A16, 0x2E040A16, Shader.TileMode.CLAMP));
+        c.drawRoundRect(listPoster, rad, rad, listFill);
+        listFill.setShader(null);
+        listStroke.setStrokeWidth((1.6f + 0.9f * f) * k);
+        listStroke.setColor(f > 0.01f ? argb(0.45f + 0.5f * f, 255, 255, 255) : 0x88FFFFFF);
+        c.drawRoundRect(listPoster, rad, rad, listStroke);
+
+        // The little golden magnifying glass at the left of the field (its lens centre is 60 px from the field's left).
+        float cy = listPoster.centerY(), lx = listPoster.left + 60 * k, lr = 17 * k;
+        listStroke.setStrokeCap(Paint.Cap.ROUND);
+        listStroke.setStrokeWidth(5.5f * k);
+        listStroke.setColor(0xFFFFD071);
+        c.drawCircle(lx, cy - 1 * k, lr, listStroke);
+        c.drawLine(lx + lr * 0.74f, cy + lr * 0.74f - 1 * k, lx + lr * 1.55f, cy + lr * 1.55f - 1 * k, listStroke);
+        listFill.setColor(0xE6FFEFC0);
+        c.drawCircle(lx - lr * 0.36f, cy - 1 * k - lr * 0.32f, 3.4f * k, listFill);
+        // A tiny four-point glint in the lens.
+        float gx = lx + 2 * k, gy = cy - 3 * k, gr = 8 * k * (0.75f + 0.25f * f);
+        listFill.setColor(0xCCFFF6D8);
+        c.drawRect(gx - gr, gy - 1.3f * k, gx + gr, gy + 1.3f * k, listFill);
+        c.drawRect(gx - 1.3f * k, gy - gr, gx + 1.3f * k, gy + gr, listFill);
+        listStroke.setStrokeCap(Paint.Cap.BUTT);
+
+        // The typed title (bright, bold) or the hint (dim), cut to the field's width; a warm caret while editing.
+        float tx = listPoster.left + 108 * k, maxW = listPoster.right - 40 * k - tx;
+        boolean has = query != null && !query.isEmpty();
+        listTitle.setTypeface(has ? listBold : Typeface.DEFAULT);
+        listTitle.setTextSize((has ? 36 : 34) * k);
+        listTitle.setColor(has ? 0xFFFFFFFF : 0xB8D6E4F2);
+        String shown = fit(has ? query : (hint == null ? "" : hint), listTitle, maxW);
+        c.drawText(shown, tx, cy + Ui.halfCap(listTitle), listTitle);
+        if (f > 0.01f) {
+            float cw = has ? Math.min(maxW, listTitle.measureText(shown)) : 0f;
+            if (cw < maxW) {
+                listFill.setColor(argb(0.85f * f, 255, 208, 110));
+                float caretX = has ? tx + cw + 6 * k : tx;
+                c.drawRoundRect(caretX, cy - 19 * k, caretX + 3.5f * k, cy + 19 * k, 1.8f * k, 1.8f * k, listFill);
+            }
+        }
+
+        boolean any = count > 0 && titles != null;
+        if (!any) {
+            // A quiet note under the field while there are no results to show yet (or at all).
+            if (note != null && !note.isEmpty()) {
+                listMeta.setTypeface(Typeface.DEFAULT);
+                listMeta.setTextSize(31 * k);
+                listMeta.setColor(0xCCD8EAF2);
+                c.drawText(fit(note, listMeta, slab.width() - 128 * k), left, top + 290 * k, listMeta);
+            }
+            return;
+        }
+
+        // The result cards: a single row of six, leaving the right end of the slab to the date badge; the row scrolls
+        // as the focus moves past the sixth card, and a card only draws in a visible slot.
+        float cw = SEARCH_CARD_W * k, ch = SEARCH_CARD_H * k, y = top + SEARCH_GRID_TOP * k;
+        float pitch = searchPitch(k, slab);
+        int save = c.save();
+        c.clipRect(slab.left + 24 * k, top + 214 * k, left + (SEARCH_VISIBLE - 1) * pitch + cw + 24 * k, slab.bottom + 10 * k);
+        listTitle.setTypeface(listBold);
+        listTitle.setTextSize(27 * k);
+        listMeta.setTypeface(Typeface.DEFAULT);
+        listMeta.setTextSize(22 * k);
+        listMeta.setColor(0xCCBFE0D6);
+        listMono.setTypeface(clockFace);
+        listMono.setTextSize(72 * k);
+        listMono.setColor(0x66D8FFF0);
+        listStroke.setStyle(Paint.Style.STROKE);
+        for (int i = 0; i < count && i < titles.length; i++) {
+            float slot = i - scroll;
+            if (slot < -1f || slot > SEARCH_VISIBLE) continue;   // a slot further out is fully clipped anyway
+            float x = left + slot * pitch;
+            float fx = i == focused ? Math.max(0f, Math.min(1f, resultFocused)) : 0f;
+            listPoster.set(x, y, x + cw, y + ch);
+            if (fx > 0.005f) {
+                // Grow a touch and rise, around the poster's centre, with the warm halo and white glow ring.
+                float s = 1 + 0.06f * fx, ccx = x + cw / 2f, ccy = y + ch / 2f - 4 * k * fx;
+                float hw = cw * s / 2f, hh = ch * s / 2f;
+                listPoster.set(ccx - hw, ccy - hh, ccx + hw, ccy + hh);
+                listRing.set(listPoster);
+                float growR = 3 * k;
+                listRing.inset(-growR, -growR);
+                float rr = 18 * k + growR;
+                listStroke.setStrokeWidth(12 * k);
+                listStroke.setColor(argb(0.12f * fx, 255, 195, 90));
+                c.drawRoundRect(listRing, rr, rr, listStroke);
+                listStroke.setStrokeWidth(6 * k);
+                listStroke.setColor(argb(0.30f * fx, 255, 220, 140));
+                c.drawRoundRect(listRing, rr, rr, listStroke);
+                listStroke.setStrokeWidth(2.6f * k);
+                listStroke.setColor(argb(0.96f * fx, 255, 255, 255));
+                c.drawRoundRect(listRing, rr, rr, listStroke);
+            }
+            float rr = 18 * k * (1 + 0.02f * fx);
+            Bitmap b = posters != null && i < posters.length ? posters[i] : null;
+            BitmapShader posterShader = art == null ? null : art.shader(b);
+            if (posterShader != null) {
+                listMatrix.setScale(listPoster.width() / b.getWidth(), listPoster.height() / b.getHeight());
+                listMatrix.postTranslate(listPoster.left, listPoster.top);
+                posterShader.setLocalMatrix(listMatrix);
+                listBitmap.setShader(posterShader);
+                c.drawRoundRect(listPoster, rr, rr, listBitmap);
+                listBitmap.setShader(null);
+            } else {
+                listFill.setShader(null);
+                listFill.setColor(0xFF0D2135);
+                c.drawRoundRect(listPoster, rr, rr, listFill);
+                String t = titles[i];
+                if (t != null && !t.isEmpty()) {
+                    listMono.setTextAlign(Paint.Align.CENTER);
+                    c.drawText(t, 0, 1, listPoster.centerX(), listPoster.centerY() + 26 * k, listMono);
+                    listMono.setTextAlign(Paint.Align.LEFT);
+                }
+            }
+            listStroke.setStrokeWidth(Math.max(1f, (1.5f + 0.8f * fx) * k));
+            listStroke.setColor(fx > 0.01f ? argb(0.27f + 0.45f * fx, 255, 255, 255) : 0x45FFFFFF);
+            c.drawRoundRect(listPoster, rr, rr, listStroke);
+            String t = titles[i] == null ? "" : titles[i];
+            listTitle.setColor(fx > 0.01f ? 0xFFFFFFFF : 0xF2F6FAF7);
+            c.drawText(t, x, y + ch + 27 * k, listTitle);
+            if (metas != null && i < metas.length && metas[i] != null && !metas[i].isEmpty()) {
+                listMeta.setColor(fx > 0.01f ? 0xE6E8FFF6 : 0xCCBFE0D6);
+                c.drawText(metas[i], x, y + ch + 51 * k, listMeta);
+            }
+        }
+        c.restoreToCount(save);
     }
 
     private static final android.text.TextPaint ELLIPSIZE = new android.text.TextPaint(Paint.ANTI_ALIAS_FLAG);

@@ -25,8 +25,8 @@ import java.util.Set;
 final class AppBackdrop {
     private AppBackdrop() {}
 
-    /** The five shelf apps' wallpapers, plus the two space scenes of the Movies and Shows tabs. */
-    private static final String[] KEYS = {"twitch", "play", "ytmusic", "youtube", "lampa", "space_movies", "space_shows"};
+    /** The five shelf apps' wallpapers, plus the three space scenes of the Movies, Shows and Search tabs. */
+    private static final String[] KEYS = {"twitch", "play", "ytmusic", "youtube", "lampa", "space_movies", "space_shows", "space_search"};
     /** Decoded 1920×1080 wallpapers (8 MB each): the focused app and its neighbours stay decoded in memory. */
     private static final LinkedHashMap<String, Bitmap> BITMAPS = new LinkedHashMap<String, Bitmap>(5, 0.75f, true) {
         @Override protected boolean removeEldestEntry(Map.Entry<String, Bitmap> eldest) {
