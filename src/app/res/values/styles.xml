@@ -9,6 +9,17 @@
         <item name="android:windowShowWallpaper">false</item>
         <item name="android:colorBackgroundCacheHint">@null</item>
     </style>
+
+    <!-- HomeScreenActivity's window (TCL's Android 14, HomeActivity#relayHome): our view still paints the whole screen, but
+         the window is marked see-through so the app underneath is only paused and never stopped. Music apps that keep
+         playing while merely paused (YouTube TV with a track from YouTube Music) then carry on behind the home screen,
+         and the mini player still has their session; an opaque window would stop them a moment after Home and the music
+         would cut out. On Android 14 FreeMyTV.Home is see-through as well (values-v34). -->
+    <style name="FreeMyTV.HomeKeepApps" parent="@style/FreeMyTV.Home">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimEnabled">false</item>
+    </style>
     <style name="FreeMyTV.QuickSettings" parent="@android:style/Theme.DeviceDefault.Dialog.NoActionBar">
         <item name="android:windowIsTranslucent">true</item>
         <item name="android:windowBackground">@android:color/transparent</item>

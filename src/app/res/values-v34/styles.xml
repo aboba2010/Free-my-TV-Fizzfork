@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Android 14: a see-through home window leaves the app just left merely paused, so a music app that keeps playing
+         while paused (YouTube TV with a track from YouTube Music) carries on behind the home screen and the clock slab's
+         mini player still has its session. Earlier Android keeps the opaque window (TCL's Android 11 records a home
+         activity as translucent whatever its theme says, and the home screen then stays under the app just left). On
+         TCL's Android 14 the home task is layered under other apps even so: HomeActivity then relays to
+         HomeScreenActivity in a task of its own (HomeActivity#relayHome). -->
+    <style name="FreeMyTV.Home" parent="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen">
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowContentOverlay">@null</item>
+        <item name="android:windowShowWallpaper">false</item>
+        <item name="android:colorBackgroundCacheHint">@null</item>
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:backgroundDimEnabled">false</item>
+    </style>
+</resources>

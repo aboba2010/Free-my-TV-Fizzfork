@@ -31,11 +31,42 @@ public class HomeActivity extends Activity {
         return intent != null && (intent.getBooleanExtra(EXTRA_ALL_APPS, false)
                 || Intent.ACTION_ALL_APPS.equals(intent.getAction()));
     }
+
+    /**
+     * On TCL's Android 14 a see-through home task is layered under the app just left, so that app stays on screen over
+     * the home screen. A see-through activity in a task of its own (HomeScreenActivity) is drawn on top there and keeps
+     * the app behind merely paused, so it carries on playing. On that TV the HOME-role activity itself stays empty and
+     * hands every launch (boot, Home key, Apps key, inputs drawer) to HomeScreenActivity; elsewhere HomeActivity is the
+     * home screen itself.
+     */
+    private boolean relayHome() {
+        return RemoteKeys.TCL && Build.VERSION.SDK_INT >= 34 && !(this instanceof HomeScreenActivity);
+    }
+
+    /** Starts or returns to HomeScreenActivity, with the parts of the launch intent it understands. */
+    private void relay(Intent intent) {
+        Intent next = new Intent(this, HomeScreenActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (intent != null) {
+            if (wantsAllApps(intent)) next.putExtra(EXTRA_ALL_APPS, true);
+            if (intent.getBooleanExtra(EXTRA_INPUTS, false)) next.putExtra(EXTRA_INPUTS, true);
+        }
+        try {
+            startActivity(next);
+        } catch (RuntimeException e) {
+            AppLog.w("home relay: " + e.getClass().getSimpleName());
+        }
+    }
+
     private HomeView home;
     private int prefsVersion = Prefs.version;   // settings changed while we were away: start over
 
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // On TCL's Android 14 the HOME-role activity only hands over to the home UI in its own task (see relayHome).
+        if (relayHome()) {
+            relay(getIntent());
+            return;
+        }
         // Fire TV: HomeActivity answers HOME too, but its manifest entry keeps resumeWhilePausing, which on Fire OS
         // leaves window focus on Amazon's paused launcher. Hand every launch to FireHomeActivity, the Fire TV home.
         if (HomeMode.AMAZON && !(this instanceof FireHomeActivity)) {
@@ -178,10 +209,12 @@ public class HomeActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
-        // TCL's Android 11 records the home activity as translucent (occludesParent=false) whatever its theme says:
-        // Android then keeps the app just left visible, and home tasks are layered under all others, so that app stays
-        // on screen over ours. Opaque again on every resume (setTranslucent is public from Android 11).
-        if (RemoteKeys.TCL && Build.VERSION.SDK_INT >= 30) setTranslucent(false);
+        // TCL records a translucent home as non-occluding whatever its theme says: Android then keeps the app just left
+        // visible, and TCL layers home tasks under all others, so that app stays on screen over ours. Opaque again on
+        // every resume (setTranslucent is public from Android 11). On Android 14 the visible home screen is instead
+        // HomeScreenActivity in a task of its own (relayHome), also see-through so the app behind keeps playing; the
+        // HOME-role activity stays an empty see-through relay, so the old opaque workaround is skipped there.
+        if (RemoteKeys.TCL && Build.VERSION.SDK_INT >= 30 && Build.VERSION.SDK_INT < 34) setTranslucent(false);
         if (prefsVersion != Prefs.version) {
             prefsVersion = Prefs.version;
             HomeData.get(this).settingsChanged();
@@ -210,6 +243,10 @@ public class HomeActivity extends Activity {
     /** Home button pressed on the home screen: back to the entry state (focus on the first app, sheet closed). */
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        if (relayHome()) {
+            relay(intent);
+            return;
+        }
         if (liveDark) {   // Home while Live TV waits for the screen: it counts as a key
             liveWaits = liveDark = false;
             hideSplash();

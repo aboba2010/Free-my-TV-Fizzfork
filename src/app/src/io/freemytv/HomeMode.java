@@ -1894,8 +1894,12 @@ final class HomeMode {
             if (!mode.equals(s.optString("mode"))) return;
             try (Adb adb = Adb.connect(c, 10_000, null)) {
                 String homePkg = packageOf(originalHome(s));   // dumpsys names an activity as "package/.Class"
-                String front = FREE.equals(mode) ? PKG + "/.HomeActivity" : homePkg == null ? null : homePkg + "/";
-                if (front != null && !adb.shell("dumpsys activity activities | grep ResumedActivity").contains(front)) {
+                // On TCL's Android 14 the visible home screen is HomeScreenActivity (HomeActivity#relayHome).
+                String resumed = adb.shell("dumpsys activity activities | grep ResumedActivity");
+                boolean inFront = FREE.equals(mode)
+                        ? resumed.contains(PKG + "/.HomeActivity") || resumed.contains(PKG + "/.HomeScreenActivity")
+                        : homePkg == null || resumed.contains(homePkg + "/");
+                if (!inFront) {
                     boolean again = System.currentTimeMillis() - s.optLong("since") < 600_000;
                     AppLog.w("memory of " + mode + " not measured: its home screen isn't in front" + (again ? ", again in a minute" : ""));
                     if (again) ModeJob.schedule(c, ModeJob.MEMORY, mode, 60_000);
