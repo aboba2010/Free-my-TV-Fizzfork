@@ -1,19 +1,23 @@
 package io.freemytv;
 
+import android.Manifest;
 import android.app.Activity;
-import android.content.ActivityNotFoundException;
-import android.content.ComponentName;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
 import android.os.SystemClock;
+import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
+import android.speech.SpeechRecognizer;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.widget.TextView;
+
+import java.util.ArrayList;
 
 /**
  * The Free My TV home screen (Android's "Home" role in Free My TV mode). It runs in the :home process: if it crashes,
@@ -232,6 +236,7 @@ public class HomeActivity extends Activity {
 
     @Override protected void onPause() {
         resumed = false;
+        cancelVoice();   // leaving the home screen (or the screen going off) stops listening
         if (liveWaits) {   // the screen going off, not another screen coming to the front
             PowerManager power = getSystemService(PowerManager.class);
             liveDark = power != null && !power.isInteractive();
@@ -243,6 +248,7 @@ public class HomeActivity extends Activity {
     /** Home button pressed on the home screen: back to the entry state (focus on the first app, sheet closed). */
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        cancelVoice();
         if (relayHome()) {
             relay(intent);
             return;
@@ -274,30 +280,125 @@ public class HomeActivity extends Activity {
 
     /** The Search tab's voice orb (HomeView.startVoiceSearch). */
     private static final int REQUEST_VOICE = 4101;
+    private static final int REQUEST_VOICE_PERM = 4102;
+
+    private SpeechRecognizer recognizer;
+    private boolean voiceActive;   // listening right now: errors after cancel() / stop() are not shown
 
     /**
-     * Opens the TV's speech input for the Search tab: Google TV's own voice overlay (Katniss' VoiceInputActivity)
-     * when it is there, answering with the recognized text through onActivityResult; otherwise whichever speech
-     * activity answers RecognizerIntent. Katniss records under its own app, so this app needs no microphone permission.
+     * The Search tab's voice orb: listens to the remote with Android's SpeechRecognizer (the TV's own recognition
+     * service, straight in this app). No Google voice overlay opens: the overlay on this TV took the whole screen and
+     * never handed a title back. Recognized words arrive in onResults as text, put into the Search field by HomeView.
      */
     void startVoice() {
+        if (voiceActive) return;
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, REQUEST_VOICE_PERM);
+            return;
+        }
+        startSpeech();
+    }
+
+    private void startSpeech() {
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            // No recognition service: let whichever speech activity answers RecognizerIntent try.
+            Intent in = recognizerIntent();
+            try {
+                startActivityForResult(in, REQUEST_VOICE);
+            } catch (RuntimeException ex) {
+                AppLog.w("voice search: " + ex.getClass().getSimpleName());
+                if (home != null) home.onVoiceFailed(HomeView.VOICE_UNAVAILABLE);
+            }
+            return;
+        }
+        try {
+            if (recognizer == null) {
+                recognizer = SpeechRecognizer.createSpeechRecognizer(this);
+                recognizer.setRecognitionListener(voiceListener);
+            }
+            Intent in = recognizerIntent();
+            in.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3);
+            voiceActive = true;
+            recognizer.startListening(in);
+        } catch (RuntimeException e) {
+            voiceActive = false;
+            releaseRecognizer();
+            AppLog.w("voice search: " + e.getClass().getSimpleName());
+            if (home != null) home.onVoiceFailed(HomeView.VOICE_UNAVAILABLE);
+        }
+    }
+
+    private Intent recognizerIntent() {
         Intent in = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
         in.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
         in.putExtra(RecognizerIntent.EXTRA_LANGUAGE, Ui.locale().toString().replace('_', '-'));
         in.putExtra(RecognizerIntent.EXTRA_PROMPT, Ui.tr("Search"));
         in.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false);
-        in.setComponent(new ComponentName("com.google.android.katniss",
-                "com.google.android.apps.tvsearch.voice.voiceinput.VoiceInputActivity"));
-        try {
-            startActivityForResult(in, REQUEST_VOICE);
-        } catch (ActivityNotFoundException | SecurityException e) {
-            in.setComponent(null);
+        return in;
+    }
+
+    private final RecognitionListener voiceListener = new RecognitionListener() {
+        @Override public void onReadyForSpeech(Bundle params) {}
+        @Override public void onBeginningOfSpeech() {}
+        @Override public void onRmsChanged(float rmsdB) {}
+        @Override public void onBufferReceived(byte[] buffer) {}
+        @Override public void onEndOfSpeech() {}
+
+        @Override public void onError(int error) {
+            if (!voiceActive) return;
+            voiceActive = false;
+            releaseRecognizer();
+            AppLog.w("voice search error " + error);
+            int reason = error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                    ? HomeView.VOICE_NO_MATCH
+                    : error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ? HomeView.VOICE_PERMISSION
+                    : HomeView.VOICE_UNAVAILABLE;
+            if (home != null) home.onVoiceFailed(reason);
+        }
+
+        @Override public void onResults(Bundle results) {
+            if (!voiceActive) return;
+            voiceActive = false;
+            releaseRecognizer();
+            ArrayList<String> list = results == null ? null : results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+            if (home != null) home.onVoiceResults(list);
+        }
+
+        @Override public void onPartialResults(Bundle partialResults) {}
+        @Override public void onEvent(int eventType, Bundle params) {}
+    };
+
+    /** Stops listening (Home pressed, another tab, Back, or the screen going away); late callbacks are ignored. */
+    void cancelVoice() {
+        if (!voiceActive) return;
+        voiceActive = false;
+        if (recognizer != null) {
             try {
-                startActivityForResult(in, REQUEST_VOICE);
-            } catch (RuntimeException ex) {
-                AppLog.w("voice search: " + ex.getClass().getSimpleName());
+                recognizer.cancel();
+            } catch (RuntimeException ignored) {
             }
         }
+        releaseRecognizer();
+    }
+
+    /** Lets the recognition service go when not listening: it does not stay bound (and in memory) on the home screen. */
+    private void releaseRecognizer() {
+        if (recognizer == null) return;
+        SpeechRecognizer r = recognizer;
+        recognizer = null;
+        try {
+            r.destroy();
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        if (requestCode == REQUEST_VOICE_PERM) {
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) startSpeech();
+            else if (home != null) home.onVoiceFailed(HomeView.VOICE_PERMISSION);
+            return;
+        }
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
     }
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
@@ -309,6 +410,8 @@ public class HomeActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        cancelVoice();
+        releaseRecognizer();
         if (home != null) {
             home.removeCallbacks(powerOnLive);
             home.destroy();

@@ -286,6 +286,11 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private final Runnable searchSuggest = this::askSearchSuggestions;   // live suggestions once typing pauses
     private EditText searchEdit;            // transparent overlay over the slab's field: the keyboard types into it
     private boolean searchEditing, searchSetText, searchVoiceFocus;   // searchVoiceFocus: a spoken query puts the focus on its results
+    // Voice search on the orb: this app listens through the TV's own speech recognition service (HomeActivity's
+    // SpeechRecognizer) and the slab says so under the field; no Google voice overlay covers the screen.
+    static final int VOICE_UNAVAILABLE = 0, VOICE_PERMISSION = 1, VOICE_NO_MATCH = 2;
+    private boolean voiceListening;
+    private int voiceFailure = -1;          // why the last try failed (VOICE_*), or -1: none
     // The mini player that takes the clock's place on the Explore tab while an app plays music (Z_NOW): previous
     // track, pause/play and next track, as round glass buttons beside the cover art.
     private static final int NOW_PREV = GlassHome.NOW_PREV, NOW_TOGGLE = GlassHome.NOW_TOGGLE, NOW_NEXT = GlassHome.NOW_NEXT;
@@ -969,6 +974,8 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         HomeApps.forgetCvteArrives(askReload);   // even a screen destroyed without ever running
         if (!running) return;
         running = false;
+        voiceListening = false;
+        voiceFailure = -1;
         finishSearchEditing();
         handler.removeCallbacks(searchSuggest);
         Plex.setListener(null);
@@ -1022,7 +1029,9 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
      */
     void reset(boolean animated) {
         wake();
+        cancelVoice();
         finishSearchEditing();
+        voiceFailure = -1;
         searchIndex = 0;
         cancelReorder(!animated);
         closeMenu(!animated);
@@ -4082,7 +4091,11 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     }
 
     private void back() {
-        if (searchEditing) {
+        if (voiceListening) {
+            cancelVoice();   // Back while the orb listens stops listening; the Search tab stays as it was
+            heroDirty = true;
+            if (running) heroLayer.invalidate();
+        } else if (searchEditing) {
             finishSearchEditing();   // the keyboard (or the field's editing) closes first, the Search tab stays
         } else if (sheetOpen && openFolder != null) {
             leaveFolder();
@@ -4108,6 +4121,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                 searchMetas = null;
                 resultScroll.snap(0);
                 retarget(false);
+                voiceFailure = -1;
                 heroDirty = true;
                 if (running) heroLayer.invalidate();
                 wake();
@@ -6053,6 +6067,10 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         if (index < 0 || index >= TABS) return;
         if (index == TAB_SEARCH && !clockMode()) return;   // the Search tab is part of the clock look only
         if (index == tab) return;
+        if (index != TAB_SEARCH) {
+            cancelVoice();
+            voiceFailure = -1;
+        }
         if (index != TAB_SEARCH) finishSearchEditing(); else searchIndex = 0;   // leaving Search puts the keyboard away
         tab = index;
         // A tab opens at its first pick, its row at the start: at once, as sliding back would first show the new
@@ -6246,6 +6264,8 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     /** OK on the prompt field (or the Search tab): shows the TV's keyboard with the caret in the slab's line. */
     private void startSearchEditing() {
         if (!clockMode() || tab != TAB_SEARCH) return;
+        cancelVoice();
+        voiceFailure = -1;
         ensureSearchEdit();
         EditText f = searchEdit;
         if (f == null) return;
@@ -6301,12 +6321,26 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         }
     }
 
-    /** The voice-search orb: hands over to HomeActivity to open the TV's speech input (the Google TV voice overlay). */
+    /** The voice-search orb: asks HomeActivity to listen with the TV's speech recognition service. */
     private void startVoiceSearch() {
         if (!clockMode() || tab != TAB_SEARCH) return;
         handler.removeCallbacks(searchSuggest);
         finishSearchEditing();
         searchIndex = SEARCH_MIC;
+        // Listening happens inside this app (no Google voice overlay): say so on the slab and drop the old results.
+        voiceListening = true;
+        voiceFailure = -1;
+        if (searchState != SEARCH_IDLE || !searchResults.isEmpty() || !searchQuery.isEmpty() || !searchPending.isEmpty()) {
+            searchToken++;
+            searchQuery = "";
+            searchPending = "";
+            searchState = SEARCH_IDLE;
+            searchError = "";
+            searchResults.clear();
+            searchTitles = null;
+            searchMetas = null;
+            resultScroll.snap(0);
+        }
         retarget(false);
         heroDirty = true;
         if (running) heroLayer.invalidate();
@@ -6314,9 +6348,53 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         if (activity instanceof HomeActivity) ((HomeActivity) activity).startVoice();
     }
 
+    /** Stops the orb's listening (Back, another tab, Home, the screen going away). */
+    private void cancelVoice() {
+        if (!voiceListening) return;
+        voiceListening = false;
+        if (activity instanceof HomeActivity) ((HomeActivity) activity).cancelVoice();
+    }
+
+    /** The speech recognizer heard a title: the first recognized line becomes the Search query, results at once. */
+    void onVoiceResults(List<String> list) {
+        String text = "";
+        if (list != null) {
+            for (String s : list) {
+                if (s != null && !s.trim().isEmpty()) {
+                    text = s.trim();
+                    break;
+                }
+            }
+        }
+        voiceListening = false;
+        wake();
+        if (text.isEmpty() || !clockMode()) {
+            voiceFailure = text.isEmpty() ? VOICE_NO_MATCH : -1;
+            heroDirty = true;
+            if (running) heroLayer.invalidate();
+            return;
+        }
+        voiceFailure = -1;
+        if (tab != TAB_SEARCH) selectTab(TAB_SEARCH);
+        zone = Z_SEARCH;
+        searchIndex = SEARCH_FIELD;
+        lastSearch = text;
+        searchVoiceFocus = true;   // its results take the focus at once, so OK on the remote opens the first one
+        submitSearch(text);
+    }
+
+    /** The orb's listening ended without a title (nothing heard, no microphone access, or no recognizer). */
+    void onVoiceFailed(int reason) {
+        voiceListening = false;
+        voiceFailure = reason;
+        wake();
+        heroDirty = true;
+        if (running) heroLayer.invalidate();
+    }
+
     /**
-     * The TV's speech input came back (HomeActivity.onActivityResult): the first recognized line becomes the Search
-     * query and its results show on the slab straight away. Cancelled (or nothing heard): the Search tab stays as it was.
+     * A speech activity that answered RecognizerIntent came back (the fallback on TVs without a recognition service):
+     * the first recognized line becomes the Search query. Cancelled: the Search tab stays as it was.
      */
     void onVoiceResult(int resultCode, Intent data) {
         ArrayList<String> list = data == null ? null : data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
@@ -6329,12 +6407,15 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                 }
             }
         }
+        voiceListening = false;
         wake();
         if (text.isEmpty() || !clockMode()) {
+            voiceFailure = resultCode == Activity.RESULT_OK ? VOICE_NO_MATCH : -1;
             heroDirty = true;
             if (running) heroLayer.invalidate();
             return;
         }
+        voiceFailure = -1;
         if (tab != TAB_SEARCH) selectTab(TAB_SEARCH);
         zone = Z_SEARCH;
         searchIndex = SEARCH_FIELD;
@@ -6353,6 +6434,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         if (q.isEmpty()) return;
         handler.removeCallbacks(searchSuggest);
         lastSearch = q;
+        voiceFailure = -1;
         finishSearchEditing();
         searchIndex = SEARCH_FIELD;
         click.open();
@@ -6502,6 +6584,10 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
 
     /** The quiet line under the prompt field: the prompt, Searching…, nothing found, or the error. */
     private String searchNote() {
+        if (voiceListening) return Ui.tr("Listening…");
+        if (voiceFailure == VOICE_NO_MATCH) return Ui.tr("Didn't catch that. Try again.");
+        if (voiceFailure == VOICE_PERMISSION) return Ui.tr("Allow microphone access for Free My TV to use voice search.");
+        if (voiceFailure == VOICE_UNAVAILABLE) return Ui.tr("Voice search isn't available right now.");
         if (searchState == SEARCH_LOADING) return Ui.tr("Searching…");
         if (searchState == SEARCH_EMPTY) return Ui.trf("Nothing found for “{query}”. Try another title.", "query", lastSearch.trim());
         if (searchState == SEARCH_ERROR) return Ui.trf("Couldn't reach TMDB: {error}", "error", searchError);

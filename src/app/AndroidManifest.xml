@@ -1,11 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="io.freemytv"
-    android:versionCode="29"
-    android:versionName="3.12">
+    android:versionCode="30"
+    android:versionName="3.13">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- The Search tab's voice orb: this app's own listening through the TV's speech recognition service, so the
+         recognized title arrives straight here (granted when the orb is first used, or through ADB). -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- On the Hisense projector only, while Android reports local media playback. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- After the TV boots (and after a TV update), checks that Free My TV mode is still as you left it. -->
