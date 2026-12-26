@@ -106,6 +106,31 @@ public class NowPlaying extends NotificationListenerService {
         volatile long durationMs;
         private MediaController current;   // the session whose track is on the slab
         private String keptKey;            // "package|title" of a track paused from the mini player: kept on the slab
+        private long holdUntil;            // while skipping: the app may drop its session for a few seconds before the next track
+        private MediaController holdController;
+        private String holdTitle;
+        private final Runnable holdEnd = () -> {
+            if (holdUntil == 0) return;
+            releaseHold();
+            update();
+        };
+
+        /** Keeps the last track on the slab while the player replaces its session for the next or previous one. */
+        private void holdAcrossSkip() {
+            if (text == null) return;
+            holdController = current;
+            holdTitle = title;
+            holdUntil = SystemClock.uptimeMillis() + 8000;
+            handler.removeCallbacks(holdEnd);
+            handler.postDelayed(holdEnd, 8000);
+        }
+
+        private void releaseHold() {
+            holdUntil = 0;
+            holdController = null;
+            holdTitle = null;
+            handler.removeCallbacks(holdEnd);
+        }
 
         Watch(Context c, Runnable changed) {
             context = c;
@@ -132,6 +157,7 @@ public class NowPlaying extends NotificationListenerService {
         void stop() {
             if (!on) return;
             on = false;
+            releaseHold();
             context.getSystemService(MediaSessionManager.class).removeOnActiveSessionsChangedListener(this);
             onActiveSessionsChanged(null);
         }
@@ -175,6 +201,12 @@ public class NowPlaying extends NotificationListenerService {
                 }
                 if (chosen == null) keptKey = null;
             }
+            // A skip (YouTube TV) destroys the session and makes a new one a few seconds later: keep the slab up and the
+            // focus on its buttons until the new track arrives (or the hold ends, so a player that really stopped clears).
+            if (chosen == null && holdUntil != 0) {
+                if (SystemClock.uptimeMillis() < holdUntil) return;
+                releaseHold();
+            }
             String now = null, nowTitle = null, nowArtist = null, nowApp = null;
             Bitmap art = null;
             long acts = 0;
@@ -195,6 +227,15 @@ public class NowPlaying extends NotificationListenerService {
                     dur = m == null ? 0 : Math.max(0, m.getLong(MediaMetadata.METADATA_KEY_DURATION));
                 }
             }
+            if (holdUntil != 0) {
+                long up = SystemClock.uptimeMillis();
+                if (chosen == null && up < holdUntil) return;
+                // The session may clear its metadata briefly between tracks: don't flash its package name.
+                if (chosen != null && !hasTitle(chosen) && up < holdUntil) return;
+                if (up >= holdUntil || chosen != null && (chosen != holdController || !Objects.equals(nowTitle, holdTitle))) {
+                    releaseHold();   // skipped to a new track or session; an old session winding down is not the new track
+                }
+            }
             current = chosen;
             boolean same = Objects.equals(now, text) && activeNow == trackPlaying && acts == actions && dur == durationMs
                     && Objects.equals(nowTitle, trackTitle) && Objects.equals(nowArtist, trackArtist)
@@ -211,6 +252,12 @@ public class NowPlaying extends NotificationListenerService {
             durationMs = dur;
             text = now;
             changed.run();
+        }
+
+        private static boolean hasTitle(MediaController mc) {
+            MediaMetadata m = mc.getMetadata();
+            MediaDescription d = m == null ? null : m.getDescription();
+            return d != null && !TextUtils.isEmpty(d.getTitle());
         }
 
         /** The title the app gives the track, or its package name when it gives none. */
@@ -294,6 +341,7 @@ public class NowPlaying extends NotificationListenerService {
                 if (s != null && (s.getActions() & wanted) != 0) {
                     MediaController.TransportControls tc = mc.getTransportControls();
                     if (tc != null) {
+                        holdAcrossSkip();
                         if (next) tc.skipToNext();
                         else tc.skipToPrevious();
                         return;
@@ -306,6 +354,7 @@ public class NowPlaying extends NotificationListenerService {
             if (am == null) return;
             int code = next ? KeyEvent.KEYCODE_MEDIA_NEXT : KeyEvent.KEYCODE_MEDIA_PREVIOUS;
             try {
+                holdAcrossSkip();
                 long t = SystemClock.uptimeMillis();
                 am.dispatchMediaKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, code, 0));
                 am.dispatchMediaKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_UP, code, 0));
